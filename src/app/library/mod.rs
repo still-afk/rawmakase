@@ -187,6 +187,11 @@ impl LibraryUi {
         self.loupe.regions.full
     }
 
+    #[cfg(test)]
+    pub(in crate::app) fn loupe_lens_loaded_for_tests(&self) -> bool {
+        self.loupe.regions.lens.is_some()
+    }
+
     /// Applies deferred invalidation signals recorded by headless [`LibraryCore`]
     /// operations so `egui` widgets and texture caches stay in sync.
     pub(in crate::app) fn sync(&mut self, core: &mut LibraryCore) {

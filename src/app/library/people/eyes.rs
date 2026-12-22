@@ -223,6 +223,9 @@ impl<C: DerefMut<Target = LibraryCore>, U: DerefMut<Target = LibraryUi>> Library
             if self.ui.hover_lens.found_photo() == Some(id) {
                 self.ui.hover_lens.forget_one_to_one();
             }
+            if self.loupe_stored().is_some_and(|s| s.photo == id) {
+                self.forget_loupe_stored();
+            }
         }
     }
 }

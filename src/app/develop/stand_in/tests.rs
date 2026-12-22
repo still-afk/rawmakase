@@ -774,3 +774,80 @@ fn opening_loupe_from_grid_does_not_open_develop_when_standard_preview_exists() 
     assert_eq!(e.core.document.catalog_photo, None);
     assert_eq!(e.core.library.as_ref().unwrap().loupe_develops(), None);
 }
+
+#[test]
+fn online_raw_loupe_magnifier_at_fit_uses_one_to_one_and_falls_back_on_read_failure() {
+    let (dir, mut e, ids, cache) = editor(&["a.ARW"]);
+    e.onboarding.visible = false;
+    e.core.module = crate::app::Module::Library;
+    store_kind(&e, &cache, ids[0], PreviewKind::Standard, (80, 60), 180);
+    store_kind(&e, &cache, ids[0], PreviewKind::OneToOne, (400, 300), 160);
+    {
+        let mut library = e.library_host().unwrap();
+        library.select(Some(ids[0]));
+        library.open_loupe();
+    }
+    // Enable parked magnifier at Fit (`zoom.on == false`) so `regions.request`
+    // is never called; the magnifier must still read the 1:1 preview lens.
+    e.view.magnifier.on = true;
+    e.view
+        .magnifier
+        .set_mode(crate::app::view::magnifier::Mode::Parked);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let _ = draw_library_frame(&mut e);
+        if e.library_ui
+            .as_ref()
+            .is_some_and(|ui| ui.loupe_lens_loaded_for_tests())
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Magnifier at Fit never loaded 1:1 preview lens"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(e.core.document.catalog_photo, None);
+    assert_eq!(e.core.library.as_ref().unwrap().loupe_develops(), None);
+
+    // Now point Loupe's worker at a cache that has only the Standard preview
+    // (1:1 evicted/unreadable) while `loupe_stored_preview` still sees 1:1.
+    // The magnifier at Fit must request the lens, detect `lens_unreadable`,
+    // and fall back cleanly to Develop.
+    let no_one_to_one = dir.path().join("only-standard.sqlite3");
+    store_kind(
+        &e,
+        &no_one_to_one,
+        ids[0],
+        PreviewKind::Standard,
+        (80, 60),
+        180,
+    );
+    e.library_ui.as_mut().unwrap().set_loupe_previews_for_tests(
+        e.core.wake.clone(),
+        crate::catalog::preview_cache::Previews::new(no_one_to_one),
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while e.core.library.as_ref().unwrap().loupe_develops().is_none() {
+        let _ = draw_library_frame(&mut e);
+        assert!(
+            Instant::now() < deadline,
+            "Magnifier at Fit never fell back to Develop when 1:1 read failed"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        e.core.library.as_ref().unwrap().loupe_develops(),
+        Some(ids[0])
+    );
+    assert!(
+        e.core
+            .library
+            .as_ref()
+            .unwrap()
+            .loupe_stored()
+            .unwrap()
+            .one_to_one_failed
+    );
+}

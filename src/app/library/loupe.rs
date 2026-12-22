@@ -665,6 +665,7 @@ impl<
             .and_then(|s| s.identity())
             .map(str::to_owned);
         let has_one_to_one = stored_entry.is_some_and(|s| s.can_zoom_stored());
+        let one_to_one_size = stored_entry.and_then(|s| s.one_to_one_size);
         // Check online stored-preview load failures BEFORE allocating the stage
         // rect so fallback hands the full CentralPanel rect straight to
         // Develop's `loupe_viewport` on this frame without surfacing a spurious
@@ -985,86 +986,106 @@ impl<
             let size = regions
                 .full
                 .filter(|_| regions.reads(photo.id, &photo.path, &source))
+                .or(one_to_one_size)
                 .or(lib_ui
                     .loupe
                     .full
                     .filter(|_| own && from_file)
                     .map(|(w, h)| [w, h]));
+            let lens_unreadable = regions.lens_unreadable(photo.id, &photo.path, &source);
             // The wheel over the lens sets its level, at any zoom: the Loupe pans
-            // by drag alone. Until the photo shows and its size is known, the
-            // parked loupe stays where it was, and only its glass waits.
-            match shown.zip(size) {
-                Some((photo_at, size)) => {
-                    magnifier.note_size(size);
-                    let scale = crate::app::view::magnifier::view_scale(photo_at, size, ppp);
-                    let hover = response.hover_pos();
-                    let placed = match strip_point {
-                        Some(at) => Some(magnifier.place_showing(
-                            ui,
-                            photo_at.lerp_inside(at),
-                            photo_at,
-                            rect,
-                            scale,
-                            minimap,
-                            &eyes,
-                        )),
-                        // The lens that follows the pointer shows over the
-                        // backdrop around the photo too, as over a table.
-                        None => magnifier
-                            .place_on_canvas(ui, hover, photo_at, rect, scale, minimap, &eyes),
-                    };
-                    let level = placed.as_ref().map(|p| magnifier.level_of(p, scale));
-                    if let Some((placed, level)) = placed.zip(level)
-                        && let Some(lens) = placed.lens_on_table(photo_at, size, level, ppp)
-                    {
-                        let [x, y, w, h] = lens.region(size);
-                        let centre = [
-                            (x as f32 + w as f32 / 2.) / size[0] as f32,
-                            (y as f32 + h as f32 / 2.) / size[1] as f32,
-                        ];
-                        let largest = ui.ctx().input(|i| i.max_texture_side);
-                        if !reads_suspended {
+            // by drag alone. Until the photo shows and its size is known (or while
+            // Track Eyes is still computing edited geometry), the parked loupe
+            // stays where it was and only its glass waits.
+            if eyes == crate::app::view::magnifier::Eyes::Placing {
+                magnifier.wait(ui, rect, minimap, people);
+            } else {
+                match shown.zip(size) {
+                    Some((photo_at, size)) => {
+                        magnifier.note_size(size);
+                        let scale = crate::app::view::magnifier::view_scale(photo_at, size, ppp);
+                        let hover = response.hover_pos();
+                        let placed = match strip_point {
+                            Some(at) => Some(magnifier.place_showing(
+                                ui,
+                                photo_at.lerp_inside(at),
+                                photo_at,
+                                rect,
+                                scale,
+                                minimap,
+                                &eyes,
+                            )),
+                            // The lens that follows the pointer shows over the
+                            // backdrop around the photo too, as over a table.
+                            None => magnifier
+                                .place_on_canvas(ui, hover, photo_at, rect, scale, minimap, &eyes),
+                        };
+                        let level = placed.as_ref().map(|p| magnifier.level_of(p, scale));
+                        if let Some((placed, level)) = placed.zip(level)
+                            && let Some(lens) = placed.lens_on_table(photo_at, size, level, ppp)
+                        {
+                            let [x, y, w, h] = lens.region(size);
+                            let centre = [
+                                (x as f32 + w as f32 / 2.) / size[0] as f32,
+                                (y as f32 + h as f32 / 2.) / size[1] as f32,
+                            ];
+                            let largest = ui.ctx().input(|i| i.max_texture_side);
+                            if !reads_suspended {
+                                regions.request_lens(
+                                    photo.id,
+                                    &photo.path,
+                                    &source,
+                                    centre,
+                                    [w, h],
+                                    largest,
+                                );
+                            }
+                            gpu.prune_zoom(regions);
+                            let [fw, fh] = size.map(|v| v as f32);
+                            let reads = regions.reads(photo.id, &photo.path, &source);
+                            let sharp = regions.lens.as_mut().filter(|_| reads).and_then(
+                                |(buf, [rx, ry, rw, rh])| {
+                                    let t = gpu.lens_texture(ui.ctx(), buf)?;
+                                    Some((t.id(), [*rx * fw, *ry * fh, *rw * fw, *rh * fh]))
+                                },
+                            );
+                            let preview = texture.as_ref().map(|t| t.id());
+                            crate::app::view::magnifier::paint_lens(
+                                ui, &lens, sharp, preview, size,
+                            );
+                        }
+                    }
+                    // A photo that couldn't be read has nothing to wait for, unless
+                    // a zoomed region still to come brings its size.
+                    None if (read_failed && !regions.pending()) || lens_unreadable => {
+                        magnifier.empty(ui, rect, minimap, people);
+                    }
+                    // The preview shown stands in, enlarged, while the photo's
+                    // own pixels load.
+                    None => {
+                        if stored.is_some() && !reads_suspended && !lens_unreadable {
                             regions.request_lens(
                                 photo.id,
                                 &photo.path,
                                 &source,
-                                centre,
-                                [w, h],
-                                largest,
+                                [0.5, 0.5],
+                                [1, 1],
+                                usize::MAX,
                             );
                         }
-                        gpu.prune_zoom(regions);
-                        let [fw, fh] = size.map(|v| v as f32);
-                        let reads = regions.reads(photo.id, &photo.path, &source);
-                        let sharp = regions.lens.as_mut().filter(|_| reads).and_then(
-                            |(buf, [rx, ry, rw, rh])| {
-                                let t = gpu.lens_texture(ui.ctx(), buf)?;
-                                Some((t.id(), [*rx * fw, *ry * fh, *rw * fw, *rh * fh]))
-                            },
-                        );
-                        let preview = texture.as_ref().map(|t| t.id());
-                        crate::app::view::magnifier::paint_lens(ui, &lens, sharp, preview, size);
+                        if !magnifier.follows()
+                            && let Some(((at, texture), size)) =
+                                shown.zip(texture.as_ref()).zip(guess.and_then(|long| {
+                                    let shape = texture.as_ref()?.size_vec2();
+                                    crate::app::view::magnifier::stand_in_size(long, shape)
+                                }))
+                        {
+                            let drawn = StandInAt::whole(at, at.intersect(rect));
+                            magnifier.stand_in(ui, texture.id(), drawn, size, rect, minimap, &eyes);
+                        } else {
+                            magnifier.wait(ui, rect, minimap, people);
+                        }
                     }
-                }
-                // A photo that couldn't be read has nothing to wait for, unless
-                // a zoomed region still to come brings its size.
-                None if read_failed && !regions.pending() => {
-                    magnifier.empty(ui, rect, minimap, people);
-                }
-                // The preview shown stands in, enlarged, while the photo's
-                // own pixels load.
-                None if !magnifier.follows()
-                    && let Some(((at, texture), size)) =
-                        shown.zip(texture.as_ref()).zip(guess.and_then(|long| {
-                            let shape = texture.as_ref()?.size_vec2();
-                            crate::app::view::magnifier::stand_in_size(long, shape)
-                        })) =>
-                {
-                    let drawn = StandInAt::whole(at, at.intersect(rect));
-                    magnifier.stand_in(ui, texture.id(), drawn, size, rect, minimap, &eyes);
-                }
-                None => {
-                    magnifier.wait(ui, rect, minimap, people);
                 }
             }
         }

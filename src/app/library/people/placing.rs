@@ -115,6 +115,10 @@ pub(in crate::app) struct Placing {
     /// Looked up by a view and neither answered nor asked, for the editor to
     /// capture and submit ([`Self::take_wants`]).
     wants: Vec<Wanted>,
+    /// Wakes the UI once when a new render is recorded in [`Self::wants`], so
+    /// `Editor::place_faces` submits it on the next frame even when no other
+    /// input or worker wake occurs.
+    wake: rawmakase_app::catalog_session::Wake,
     lane: usize,
     /// Files saved again so far.
     renewals: u64,
@@ -135,6 +139,7 @@ impl Placing {
         work: fn(&Job) -> anyhow::Result<Option<EditGeometry>>,
     ) -> Self {
         let (tx, done) = channel();
+        let worker_wake = wake.clone();
         let worker = Latest::with_lanes(LANES, move |Stamped { job, renewals }: Stamped| {
             // A panic answers too, or the render would wait for ever.
             let placed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&job)));
@@ -144,7 +149,7 @@ impl Placing {
                 Ok(Err(_)) | Err(_) => Placed::Unplaced(UNREADABLE),
             };
             if tx.send((job.wanted, renewals, placed)).is_ok() {
-                wake();
+                worker_wake();
             }
         });
         Self {
@@ -153,6 +158,7 @@ impl Placing {
             kept: VecDeque::new(),
             asked: Vec::new(),
             wants: Vec::new(),
+            wake,
             lane: 0,
             renewals: 0,
             renewed: Vec::new(),
@@ -177,6 +183,7 @@ impl Placing {
         }
         if !self.is_asked(wanted) && !self.wants.contains(wanted) {
             self.wants.push(wanted.clone());
+            (self.wake)();
         }
         None
     }

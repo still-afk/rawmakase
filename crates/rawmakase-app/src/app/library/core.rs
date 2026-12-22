@@ -100,7 +100,7 @@ impl LoupeStored {
         (!self.identity.is_empty()).then_some(self.identity.as_str())
     }
     /// Whether a cached preview is available to draw at Fit in the Loupe.
-    pub fn can_show_fit(&self) -> bool {
+    fn can_show_fit(&self) -> bool {
         !self.identity.is_empty()
             && ((self.has_standard && !self.standard_failed)
                 || (self.has_one_to_one && !self.one_to_one_failed))
@@ -595,12 +595,6 @@ impl LibraryCore {
         let photo = self.selection.active.and_then(|id| self.photo(id))?;
         self.develops(photo)
             .then(|| (photo.id, self.is_available(&photo.path)))
-    }
-    /// The offline photo the Loupe shows that a stored preview can stand in for:
-    /// one it would develop (see [`Self::loupe_develops`]).
-    pub fn loupe_offline_developed(&self) -> Option<PhotoId> {
-        self.loupe_active_developed()
-            .and_then(|(id, available)| (!available).then_some(id))
     }
     /// Records what the preview cache holds for the active developed photo in
     /// the Loupe.
