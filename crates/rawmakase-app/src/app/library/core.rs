@@ -53,6 +53,67 @@ impl View {
     ];
 }
 
+/// What the preview cache holds for the active developed photo in the Library
+/// Loupe, looked up once per photo, edit stamp and cache revision.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoupeStored {
+    pub photo: PhotoId,
+    pub path: PathBuf,
+    pub available: bool,
+    pub edit_stamp: u64,
+    /// The edit's preview identity (`preview_build::preview_identity`), or empty
+    /// when the edit could not be read.
+    pub identity: String,
+    /// Whether a current Standard preview is cached for `(path, identity)`.
+    pub has_standard: bool,
+    /// Whether a current 1:1 preview is cached for `(path, identity)`.
+    pub has_one_to_one: bool,
+    /// Whether the photo's edit enables HDR output (so an HDR display renders
+    /// live instead of showing an SDR JPEG preview).
+    pub hdr_enabled: bool,
+    /// Whether loading the stored Standard preview failed after lookup (evicted
+    /// or corrupt), forcing live fallback for an online photo.
+    pub standard_failed: bool,
+    /// Whether loading the stored 1:1 preview failed after lookup (evicted or
+    /// corrupt), forcing live fallback for an online photo.
+    pub one_to_one_failed: bool,
+    /// Whether this online developed photo should currently be drawn by the
+    /// Loupe's own viewer rather than Develop's live viewport.
+    pub use_stored: bool,
+    /// The next photo in the direction of travel, when it also has a current
+    /// stored preview ready for background prefetch.
+    pub next: Option<(PhotoId, PathBuf, String)>,
+}
+
+impl LoupeStored {
+    /// Non-empty stored preview identity.
+    pub fn identity(&self) -> Option<&str> {
+        (!self.identity.is_empty()).then_some(self.identity.as_str())
+    }
+    /// Whether a cached preview is available to draw at Fit in the Loupe.
+    pub fn can_show_fit(&self) -> bool {
+        !self.identity.is_empty()
+            && ((self.has_standard && !self.standard_failed)
+                || (self.has_one_to_one && !self.one_to_one_failed))
+    }
+    /// Whether a cached 1:1 preview is available to zoom or magnify in the Loupe.
+    pub fn can_zoom_stored(&self) -> bool {
+        !self.identity.is_empty() && self.has_one_to_one && !self.one_to_one_failed
+    }
+    /// Whether an online developed photo can be served by the Loupe's own viewer
+    /// without opening Develop's live pipeline.
+    pub fn can_serve_online(&self, needs_one_to_one: bool, hdr_display: bool) -> bool {
+        if self.hdr_enabled && hdr_display {
+            return false;
+        }
+        if needs_one_to_one {
+            self.can_zoom_stored()
+        } else {
+            self.can_show_fit()
+        }
+    }
+}
+
 /// Signals accumulated by headless [`LibraryCore`] mutations for a frontend UI
 /// adapter (`LibraryUi`) to drain before drawing.
 #[derive(Default)]
@@ -184,9 +245,9 @@ pub struct LibraryCore {
     /// for as long, also once previews are read again
     /// ([`Self::resume_preview_reads`]).
     pub(crate) background_held: bool,
-    /// The offline RAW in the Loupe and its stored preview's identity, as the
-    /// editor works it out.
-    pub loupe_stored: Option<(PhotoId, String)>,
+    /// What the preview cache holds for the active developed photo in the Loupe,
+    /// as the editor works it out.
+    pub loupe_stored: Option<LoupeStored>,
     /// Photos whose Develop edits are currently queued or retained on the
     /// background autosave worker (not yet persisted to SQLite), so
     /// [`Self::develops`] treats an online JPEG/PNG/TIFF with its first pending
@@ -516,33 +577,68 @@ impl LibraryCore {
             self.scroll_to_active = true;
         }
     }
-    /// The offline photo the Loupe shows that a stored preview can stand in for:
-    /// one it would develop (see [`Self::loupe_develops`]).
-    pub fn loupe_offline_developed(&self) -> Option<PhotoId> {
+    /// The active photo in the Loupe when it is one Develop would render (a RAW
+    /// or an edited JPEG/PNG/TIFF/etc.), paired with whether its file is online.
+    pub fn loupe_active_developed(&self) -> Option<(PhotoId, bool)> {
         if !self.loupe_open() {
             return None;
         }
         let photo = self.selection.active.and_then(|id| self.photo(id))?;
-        (!self.is_available(&photo.path) && self.develops(photo)).then_some(photo.id)
+        self.develops(photo)
+            .then(|| (photo.id, self.is_available(&photo.path)))
     }
-    /// The identity of the stored preview the Loupe shows for an offline photo it
-    /// would develop.
-    pub fn set_loupe_stored(&mut self, stored: Option<(PhotoId, String)>) {
+    /// The offline photo the Loupe shows that a stored preview can stand in for:
+    /// one it would develop (see [`Self::loupe_develops`]).
+    pub fn loupe_offline_developed(&self) -> Option<PhotoId> {
+        self.loupe_active_developed()
+            .and_then(|(id, available)| (!available).then_some(id))
+    }
+    /// Records what the preview cache holds for the active developed photo in
+    /// the Loupe.
+    pub fn set_loupe_stored(&mut self, stored: Option<LoupeStored>) {
         self.loupe_stored = stored;
     }
-    pub fn loupe_stored(&self) -> Option<&(PhotoId, String)> {
+    pub fn loupe_stored(&self) -> Option<&LoupeStored> {
         self.loupe_stored.as_ref()
     }
+    pub fn loupe_stored_mut(&mut self) -> Option<&mut LoupeStored> {
+        self.loupe_stored.as_mut()
+    }
+    /// Whether `id` has an unsaved edit still queued on the background autosave
+    /// worker.
+    pub fn has_unsaved_edit(&self, id: PhotoId) -> bool {
+        self.unsaved_edits.contains(&id)
+    }
+    /// Drops the cached Loupe stored-preview lookup so the next frame queries
+    /// the preview cache again.
+    pub fn forget_loupe_stored(&mut self) {
+        self.loupe_stored = None;
+    }
     /// The photo the Loupe shows through Develop's pipeline: the active photo,
-    /// when it is online and a RAW or an edited JPEG, TIFF or PNG. An unedited
-    /// one, which its defaults reproduce, and offline photos are shown by the
-    /// Loupe's own, quicker preview instead.
+    /// when it is online and a RAW or an edited JPEG, TIFF or PNG, unless a
+    /// current stored preview covers the current view (Fit with a Standard or
+    /// 1:1 preview, or zoomed/magnified with a 1:1 preview). An unedited
+    /// rendered file, which its defaults reproduce, and offline photos are shown
+    /// by the Loupe's own, quicker preview instead.
     pub fn loupe_develops(&self) -> Option<PhotoId> {
         if !self.loupe_open() {
             return None;
         }
         let photo = self.selection.active.and_then(|id| self.photo(id))?;
-        (self.is_available(&photo.path) && self.develops(photo)).then_some(photo.id)
+        if !self.is_available(&photo.path) || !self.develops(photo) {
+            return None;
+        }
+        if !self.unsaved_edits.contains(&photo.id)
+            && self.loupe_stored.as_ref().is_some_and(|stored| {
+                stored.photo == photo.id
+                    && stored.path == photo.path
+                    && stored.available
+                    && stored.use_stored
+            })
+        {
+            return None;
+        }
+        Some(photo.id)
     }
     /// Whether `photo` is shown developed: a RAW always, a JPEG, TIFF or PNG once
     /// it has an edit of its own.
@@ -680,6 +776,7 @@ impl LibraryCore {
             self.filter_badges_cache.borrow_mut().1.remove(id);
         }
         *self.filter_usage_counts_cache.borrow_mut() = None;
+        self.loupe_stored = None;
         self.ui_signals.gpu_prune_previews = true;
         self.ui_signals.gpu_prune_screen = true;
         let reread = self.reload_after_added();
@@ -2288,6 +2385,7 @@ impl LibraryCore {
         self.screen.set_display(display.clone());
         self.cache.set_display(display);
         self.ui_signals.gpu_prune_previews = true;
+        self.loupe_stored = None;
         self.ui_signals.gpu_prune_screen = true;
         self.ui_signals.gpu_prune_zoom = true;
     }
@@ -2542,6 +2640,7 @@ impl LibraryCore {
                 self.screen.forget(id);
             }
             self.ui_signals.gpu_prune_screen = true;
+            self.loupe_stored = None;
             self.ui_signals.one_to_one_stale = true;
         }
     }
@@ -2617,6 +2716,7 @@ impl LibraryCore {
             self.cache.ask_again(id);
             self.screen.forget(id);
         }
+        self.loupe_stored = None;
         self.ui_signals.gpu_prune_screen = true;
     }
     pub(crate) fn take_stand_in_renewed(&mut self) -> Vec<PathBuf> {
@@ -2673,6 +2773,7 @@ impl LibraryCore {
             self.cache.ask_again(id);
             self.screen.forget(id);
         }
+        self.loupe_stored = None;
         self.ui_signals.gpu_prune_screen = true;
         self.ui_signals.gpu_prune_zoom = true;
     }
@@ -2707,6 +2808,7 @@ impl LibraryCore {
         for id in unedited {
             self.cache.forget(id);
         }
+        self.loupe_stored = None;
         self.ui_signals.gpu_prune_previews = true;
         self.ui_signals.gpu_prune_screen = true;
         self.ui_signals.one_to_one_stale = true;

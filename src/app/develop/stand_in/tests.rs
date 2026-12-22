@@ -10,30 +10,51 @@ use std::time::{Duration, Instant};
 fn editor(names: &[&str]) -> (tempfile::TempDir, Editor, Vec<PhotoId>, PathBuf) {
     let (dir, mut e, ids) = editor_with_catalog(names).unwrap();
     let cache = dir.path().join("previews.sqlite3");
+    let previews = crate::catalog::preview_cache::Previews::new(cache.clone());
     let tx = e.core.tx.clone();
     e.core.stand_ins = StandIns::new(
         move |stand_in| {
             let _ = tx.send(Event::StandIn(Box::new(stand_in)));
         },
         e.core.wake.clone(),
-        crate::catalog::preview_cache::Previews::new(cache.clone()),
+        previews.clone(),
     );
+    e.core.preview_builds.previews = previews.clone();
+    if let Some(ui) = e.library_ui.as_mut() {
+        ui.set_loupe_previews_for_tests(e.core.wake.clone(), previews);
+    }
     (dir, e, ids, cache)
 }
-/// Stores a Standard preview of `photo` for the edit it has now, `color` throughout.
-fn store(e: &Editor, cache: &Path, photo: PhotoId, color: u8) {
+/// Stores a `kind` preview of `photo` for the edit it has now, `size` pixels
+/// wide and high, filled with `color`.
+fn store_kind(
+    e: &Editor,
+    cache: &Path,
+    photo: PhotoId,
+    kind: PreviewKind,
+    size: (u32, u32),
+    color: u8,
+) {
     let wanted = e.stand_in_for(photo).unwrap();
+    let edge = match kind {
+        PreviewKind::Standard => 2048,
+        PreviewKind::OneToOne => 0,
+    };
     PreviewCache::open(cache)
         .unwrap()
         .store_sized(
             &wanted.path,
             &wanted.identity,
-            PreviewKind::Standard,
+            kind,
             &Stamp::read(&wanted.path).unwrap(),
-            2048,
-            &image::RgbImage::from_pixel(40, 20, image::Rgb([color; 3])),
+            edge,
+            &image::RgbImage::from_pixel(size.0, size.1, image::Rgb([color; 3])),
         )
         .unwrap();
+}
+/// Stores a Standard preview of `photo` for the edit it has now, `color` throughout.
+fn store(e: &Editor, cache: &Path, photo: PhotoId, color: u8) {
+    store_kind(e, cache, photo, PreviewKind::Standard, (40, 20), color);
 }
 /// Starts loading `photo` as `load_raw` does, without decoding anything.
 fn open(e: &mut Editor, photo: PhotoId, neighbour: Option<PhotoId>) -> u64 {
@@ -204,9 +225,10 @@ fn an_offline_raw_in_the_loupe_gets_its_stored_preview_identity() {
     library.select(Some(ids[0]));
     library.open_loupe();
     e.loupe_stored_preview();
+    let stored = e.core.library.as_ref().unwrap().loupe_stored().unwrap();
     assert_eq!(
-        e.core.library.as_ref().unwrap().loupe_stored(),
-        Some(&(ids[0], wanted.identity))
+        (stored.photo, stored.identity.as_str()),
+        (ids[0], wanted.identity.as_str())
     );
 }
 
@@ -238,9 +260,10 @@ fn an_edited_jpeg_has_a_stored_preview_and_an_unedited_one_does_not() {
     library.select(Some(ids[0]));
     library.open_loupe();
     e.loupe_stored_preview();
+    let stored = e.core.library.as_ref().unwrap().loupe_stored().unwrap();
     assert_eq!(
-        e.core.library.as_ref().unwrap().loupe_stored(),
-        Some(&(ids[0], wanted.identity))
+        (stored.photo, stored.identity.as_str()),
+        (ids[0], wanted.identity.as_str())
     );
 }
 
@@ -343,5 +366,276 @@ fn stand_in_packed_rgba_to_color_image_reuses_allocation_in_place() {
             egui::Color32::from_rgb(10, 20, 30),
             egui::Color32::from_rgb(200, 150, 100),
         ]
+    );
+}
+
+fn draw_library_frame(e: &mut Editor) -> Vec<String> {
+    fn collect(shape: &egui::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(t) => out.push(t.galley.text().to_owned()),
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, out)),
+            _ => {}
+        }
+    }
+    let ctx = e.context.clone();
+    let mut output = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::Vec2::new(1200., 800.),
+            )),
+            ..Default::default()
+        },
+        |ui| e.draw(ui),
+    );
+    output.textures_delta.clear();
+    let mut texts = Vec::new();
+    for clipped in &output.shapes {
+        collect(&clipped.shape, &mut texts);
+    }
+    texts
+}
+
+#[test]
+fn online_raw_loupe_uses_current_standard_preview_without_opening_develop() {
+    let (_dir, mut e, ids, cache) = editor(&["a.ARW", "b.ARW"]);
+    e.onboarding.visible = false;
+    e.core.module = crate::app::Module::Library;
+    // Without a stored Standard preview, an online RAW still routes through Develop.
+    {
+        let mut library = e.library_host().unwrap();
+        library.select(Some(ids[0]));
+        library.open_loupe();
+    }
+    e.loupe_stored_preview();
+    assert_eq!(
+        e.core.library.as_ref().unwrap().loupe_develops(),
+        Some(ids[0])
+    );
+
+    // Once current Standard previews exist for both photos, Loupe serves photo 0
+    // directly from its Standard preview without opening Develop and records
+    // photo 1 as the prefetched neighbor.
+    store(&e, &cache, ids[0], 180);
+    store(&e, &cache, ids[1], 120);
+    e.core.library.as_mut().unwrap().forget_loupe_stored();
+    e.loupe_stored_preview();
+    let stored = e.core.library.as_ref().unwrap().loupe_stored().unwrap();
+    assert!(stored.has_standard && !stored.has_one_to_one && stored.use_stored);
+    assert_eq!(stored.next.as_ref().map(|(id, ..)| *id), Some(ids[1]));
+    assert_eq!(e.core.library.as_ref().unwrap().loupe_develops(), None);
+
+    // Drawing the Library Loupe loads the Standard preview without opening the
+    // RAW in Develop.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let _ = draw_library_frame(&mut e);
+        if e.library_host_ref()
+            .and_then(|l| l.loupe_texture_size_for_tests())
+            .is_some()
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Loupe never showed Standard preview"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(e.core.document.catalog_photo, None);
+    assert!(e.library_host_ref().unwrap().loupe_develops().is_none());
+}
+
+#[test]
+fn online_raw_loupe_zoom_uses_one_to_one_preview_or_falls_back_to_develop() {
+    let (_dir, mut e, ids, cache) = editor(&["a.ARW"]);
+    e.onboarding.visible = false;
+    e.core.module = crate::app::Module::Library;
+    store(&e, &cache, ids[0], 180);
+    {
+        let mut library = e.library_host().unwrap();
+        library.select(Some(ids[0]));
+        library.open_loupe();
+    }
+    e.loupe_stored_preview();
+    assert_eq!(e.core.library.as_ref().unwrap().loupe_develops(), None);
+
+    // Zooming in without a 1:1 preview falls back to Develop's live viewport.
+    e.set_zoom(1.0);
+    assert_eq!(
+        e.core.library.as_ref().unwrap().loupe_develops(),
+        Some(ids[0])
+    );
+    // Returning to Fit restores preview-backed Loupe.
+    e.set_zoom(0.0);
+    assert_eq!(e.core.library.as_ref().unwrap().loupe_develops(), None);
+    // Turning on the magnifier without a 1:1 preview also falls back to Develop.
+    e.view.magnifier.on = true;
+    e.loupe_stored_preview();
+    assert_eq!(
+        e.core.library.as_ref().unwrap().loupe_develops(),
+        Some(ids[0])
+    );
+    e.view.magnifier.on = false;
+
+    // Once a current 1:1 preview exists, both zoom and magnifier stay in the
+    // Loupe's preview-backed viewer without opening Develop or showing an
+    // offline notice.
+    store_kind(&e, &cache, ids[0], PreviewKind::OneToOne, (300, 200), 160);
+    e.core.library.as_mut().unwrap().forget_loupe_stored();
+    e.view.zoom.on = true;
+    e.view.zoom.level = 1.0;
+    e.loupe_stored_preview();
+    assert_eq!(e.core.library.as_ref().unwrap().loupe_develops(), None);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let texts = loop {
+        let texts = draw_library_frame(&mut e);
+        if e.library_ui
+            .as_ref()
+            .and_then(|ui| ui.loupe_regions_full_for_tests())
+            == Some([300, 200])
+        {
+            break texts;
+        }
+        assert!(Instant::now() < deadline, "1:1 region never loaded");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(e.core.document.catalog_photo, None);
+    assert!(
+        !texts.iter().any(|t| t.contains("Offline")),
+        "online 1:1 zoom must not claim the photo is offline: {texts:?}"
+    );
+}
+
+#[test]
+fn online_raw_loupe_falls_back_to_develop_on_edit_change_unsaved_edit_and_hdr() {
+    let (_dir, mut e, ids, cache) = editor(&["a.ARW"]);
+    e.onboarding.visible = false;
+    e.core.module = crate::app::Module::Library;
+    store(&e, &cache, ids[0], 180);
+    {
+        let mut library = e.library_host().unwrap();
+        library.select(Some(ids[0]));
+        library.open_loupe();
+    }
+    e.loupe_stored_preview();
+    assert_eq!(e.core.library.as_ref().unwrap().loupe_develops(), None);
+
+    // An unsaved Develop edit forces live Develop rendering even while the old
+    // saved edit still has a Standard preview.
+    e.core.document.catalog_photo = Some(ids[0]);
+    e.core.document.edit.save_state_mut().mark_changed();
+    e.loupe_stored_preview();
+    assert_eq!(
+        e.core.library.as_ref().unwrap().loupe_develops(),
+        Some(ids[0])
+    );
+    e.core.document.edit.save_state_mut().saved();
+    e.loupe_stored_preview();
+    assert_eq!(e.core.library.as_ref().unwrap().loupe_develops(), None);
+
+    // Saving a new HDR edit invalidates the old Standard preview (via edit_stamp).
+    let path = e
+        .core
+        .library
+        .as_ref()
+        .unwrap()
+        .photo(ids[0])
+        .unwrap()
+        .path
+        .clone();
+    let mut recipe = crate::model::recipe::Recipe {
+        exposure: 0.5,
+        ..Default::default()
+    };
+    recipe.hdr.enabled = true;
+    e.core
+        .library
+        .as_mut()
+        .unwrap()
+        .session
+        .save_edit(
+            ids[0],
+            &path,
+            &crate::storage::Identity::read(&path).unwrap(),
+            &recipe,
+            &Default::default(),
+            crate::catalog::HistoryUpdate::Keep,
+        )
+        .unwrap();
+    e.loupe_stored_preview();
+    assert_eq!(
+        e.core.library.as_ref().unwrap().loupe_develops(),
+        Some(ids[0])
+    );
+
+    // Once the HDR edit's Standard preview is built: SDR displays use it, while
+    // an HDR-capable display keeps live rendering so HDR highlights aren't lost.
+    store(&e, &cache, ids[0], 150);
+    e.core.library.as_mut().unwrap().forget_loupe_stored();
+    e.view.hdr_display = crate::app::shell::display::HdrDisplay::default();
+    e.loupe_stored_preview();
+    assert_eq!(e.core.library.as_ref().unwrap().loupe_develops(), None);
+    e.view.hdr_display = crate::app::shell::display::HdrDisplay {
+        headroom: 4.,
+        potential: 4.,
+        float_surface: true,
+        hdr_switched_off: false,
+        sdr_float_surface: false,
+    };
+    e.loupe_stored_preview();
+    assert_eq!(
+        e.core.library.as_ref().unwrap().loupe_develops(),
+        Some(ids[0])
+    );
+}
+
+#[test]
+fn online_raw_loupe_falls_back_to_develop_when_stored_preview_fails_to_load() {
+    let (_dir, mut e, ids, cache) = editor(&["a.ARW"]);
+    e.onboarding.visible = false;
+    e.core.module = crate::app::Module::Library;
+    store(&e, &cache, ids[0], 180);
+    {
+        let mut library = e.library_host().unwrap();
+        library.select(Some(ids[0]));
+        library.open_loupe();
+    }
+    e.loupe_stored_preview();
+    assert_eq!(e.core.library.as_ref().unwrap().loupe_develops(), None);
+
+    // Evict the cached Standard preview right after the lookup, simulating LRU
+    // eviction or corruption before the Loupe worker reads it.
+    let path = e
+        .core
+        .library
+        .as_ref()
+        .unwrap()
+        .photo(ids[0])
+        .unwrap()
+        .path
+        .clone();
+    PreviewCache::open(&cache)
+        .unwrap()
+        .discard(&[path], PreviewKind::Standard)
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while e.core.library.as_ref().unwrap().loupe_develops().is_none() {
+        let _ = draw_library_frame(&mut e);
+        assert!(
+            Instant::now() < deadline,
+            "Loupe never fell back to Develop after stored preview read failed"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        e.core.library.as_ref().unwrap().loupe_develops(),
+        Some(ids[0])
+    );
+    assert!(
+        !e.core.messages.line().contains("Preview unavailable"),
+        "online fallback must not show a spurious preview-unavailable warning: {}",
+        e.core.messages.line()
     );
 }

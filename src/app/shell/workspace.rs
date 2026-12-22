@@ -475,6 +475,20 @@ impl Editor {
         self.drain_settled_autosaves();
         self.reconcile_view();
     }
+    /// Keeps `PreviewBuilds`'s display long edge in sync with the current
+    /// monitor so `StandardPreviewSize::Auto` matches the display's physical
+    /// pixels.
+    fn update_display_standard_size(&mut self, ctx: &egui::Context) {
+        let ppp = ctx.pixels_per_point();
+        let long_edge = (ppp.is_finite() && ppp > 0.)
+            .then(|| ctx.input(|i| i.viewport().monitor_size))
+            .flatten()
+            .filter(|size| size.x.is_finite() && size.y.is_finite())
+            .map(|size| (size.x.max(size.y) * ppp).round() as u32)
+            .filter(|&edge| edge > 0);
+        self.core.preview_builds.set_display_long_edge(long_edge);
+    }
+
     /// `host.visible`-gated polls that run before the Develop frame.
     fn tick_visible_before_frame(&mut self) {
         if self.core.module == Module::Develop {
@@ -529,6 +543,7 @@ impl Editor {
     }
     pub(in crate::app) fn draw(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        self.update_display_standard_size(&ctx);
         // Every shortcut below takes its keys from here.
         let keys = FrameKeys::begin(&ctx, self.core.keymap.effective());
         // A key Preferences waits for runs nothing; the page takes it.
@@ -1833,11 +1848,11 @@ impl Editor {
             });
         }
         self.take_library_messages();
+        self.loupe_stored_preview();
         let develops = self.core.library.as_ref().and_then(|l| l.loupe_develops());
         if develops != self.core.loupe_tried() {
             self.core.set_loupe_tried(None);
         }
-        self.loupe_stored_preview();
         if self.panel_shown(WorkspacePanel::Right) {
             action.then(self.library_right_panel(ui));
         }

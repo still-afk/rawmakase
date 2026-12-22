@@ -10,7 +10,8 @@ use super::preview_build_worker::{
 #[cfg(not(test))]
 use super::preview_build_worker::{Builder, Item, Outcome};
 pub(in crate::app) use super::preview_build_worker::{
-    DISCARD_CHOICES, PreviewBuilds, Progress, Queued, STANDARD_SIZES, converts_a_negative, has_edit,
+    DISCARD_CHOICES, PreviewBuilds, Progress, Queued, STANDARD_SIZES, StandardPreviewSize,
+    converts_a_negative, has_edit,
 };
 use crate::app::Editor;
 use crate::app::library::compare::{Framing, OneToOne};
@@ -386,17 +387,19 @@ impl Editor {
             }
         }
         for done in finished {
-            // Compare looks its 1:1 preview up again.
+            // Compare and the Loupe look their stored previews up again.
             if done.item.kind == PreviewKind::OneToOne
                 && let Some(mut host) = self.library_host()
             {
                 host.compare_one_to_one_built(done.item.photo);
+                host.forget_loupe_stored();
             }
             if done.item.kind == PreviewKind::Standard
                 && matches!(done.outcome, Outcome::Built(_))
                 && let Some(mut host) = self.library_host()
             {
                 host.hover_lens_standard_built(done.item.photo);
+                host.forget_loupe_stored();
             }
             if let Outcome::Built(Some(thumbnail)) = done.outcome {
                 self.show_built(&done.item, &thumbnail);
@@ -464,12 +467,14 @@ impl Editor {
                     ]
                 });
         if (one_to_one || standard)
-            && let Some(host) = self.library_host()
+            && let Some(mut host) = self.library_host()
         {
             if one_to_one {
                 host.ui.forget_compare_one_to_one();
             }
             host.ui.hover_lens.forget_one_to_one();
+            host.forget_loupe_stored();
+            host.ui.forget_loupe_stored();
         }
         let in_compare = self.core.module == crate::app::Module::Library
             && self.core.library.as_ref().is_some_and(|l| l.compare_open());
