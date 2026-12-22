@@ -1041,6 +1041,11 @@ fn online_raw_loupe_zoom_keeps_preview_drawn_before_region_finishes() {
     e.core.library.as_mut().unwrap().reads_suspended = true;
     e.set_zoom(1.0);
     let textures = drawn_textures(&mut e);
+    let current_tex = e
+        .library_ui
+        .as_ref()
+        .and_then(|ui| ui.loupe_texture_id_for_tests())
+        .unwrap_or(preview_tex);
     assert_eq!(
         e.library_ui
             .as_ref()
@@ -1048,7 +1053,160 @@ fn online_raw_loupe_zoom_keeps_preview_drawn_before_region_finishes() {
         None
     );
     assert!(
-        textures.contains(&preview_tex),
-        "zooming an online stored 1:1 photo must keep its preview drawn while regions.full loads"
+        textures.contains(&current_tex),
+        "zooming an online stored 1:1 photo must keep its preview drawn while regions.full loads (current={current_tex:?}, drawn={textures:?})"
+    );
+}
+
+#[test]
+fn offline_stored_one_to_one_read_error_falls_back_to_fit_geometry() {
+    fn preview_rects(e: &mut Editor, target: egui::TextureId) -> (Vec<egui::Rect>, Vec<String>) {
+        fn collect(
+            shape: &egui::Shape,
+            target: egui::TextureId,
+            rects: &mut Vec<egui::Rect>,
+            texts: &mut Vec<String>,
+        ) {
+            match shape {
+                egui::Shape::Vec(shapes) => {
+                    shapes.iter().for_each(|s| collect(s, target, rects, texts))
+                }
+                egui::Shape::Text(t) => texts.push(t.galley.text().to_owned()),
+                other if other.texture_id() == target => rects.push(other.visual_bounding_rect()),
+                _ => {}
+            }
+        }
+        let ctx = e.context.clone();
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::Vec2::new(1200., 800.),
+                )),
+                ..Default::default()
+            },
+            |ui| e.draw(ui),
+        );
+        output.textures_delta.clear();
+        let (mut rects, mut texts) = (Vec::new(), Vec::new());
+        for clipped in &output.shapes {
+            collect(&clipped.shape, target, &mut rects, &mut texts);
+        }
+        (rects, texts)
+    }
+
+    let (dir, mut e, ids, cache) = editor(&["a.ARW"]);
+    e.onboarding.visible = false;
+    e.core.module = crate::app::Module::Library;
+    store_kind(&e, &cache, ids[0], PreviewKind::Standard, (80, 60), 180);
+    store_kind(&e, &cache, ids[0], PreviewKind::OneToOne, (4000, 3000), 160);
+    // Remove the RAW from disk so availability genuinely treats the photo as
+    // offline across frames, while `loupe_stored_preview` still records
+    // `one_to_one_size = Some([4000, 3000])`.
+    let raw_path = e
+        .core
+        .library
+        .as_ref()
+        .unwrap()
+        .photo(ids[0])
+        .unwrap()
+        .path
+        .clone();
+    let only_standard = dir.path().join("only-standard-offline.sqlite3");
+    store_kind(
+        &e,
+        &only_standard,
+        ids[0],
+        PreviewKind::Standard,
+        (80, 60),
+        180,
+    );
+    std::fs::remove_file(&raw_path).unwrap();
+    e.core
+        .library
+        .as_mut()
+        .unwrap()
+        .availability
+        .set_available(Default::default());
+    {
+        let mut library = e.library_host().unwrap();
+        library.select(Some(ids[0]));
+        library.open_loupe();
+    }
+    // Load the Standard preview at Fit first.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let preview_tex = loop {
+        let _ = draw_library_frame(&mut e);
+        if let Some(id) = e
+            .library_ui
+            .as_ref()
+            .and_then(|ui| ui.loupe_texture_id_for_tests())
+        {
+            break id;
+        }
+        assert!(Instant::now() < deadline, "Standard preview never loaded");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+
+    // Point Loupe's worker at a cache containing only the Standard preview so
+    // zooming fails to read the 1:1 preview while `loupe_stored` still records
+    // `one_to_one_size = Some([4000, 3000])`.
+    e.library_ui.as_mut().unwrap().set_loupe_previews_for_tests(
+        e.core.wake.clone(),
+        crate::catalog::preview_cache::Previews::new(only_standard),
+    );
+    // Re-load Standard from the new worker before zooming so `preview_tex` is fresh.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let preview_tex = loop {
+        let _ = draw_library_frame(&mut e);
+        if let Some(id) = e
+            .library_ui
+            .as_ref()
+            .and_then(|ui| ui.loupe_texture_id_for_tests())
+            .filter(|&id| id != preview_tex)
+        {
+            break id;
+        }
+        assert!(Instant::now() < deadline, "Standard preview never reloaded");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    e.view.zoom.on = true;
+    e.view.zoom.level = 1.0;
+
+    // Wait for `regions` to fail reading the missing 1:1 preview, then verify
+    // the Loupe draws the preview at Fit size (<= 1200x800), not stretched to
+    // 4000x3000.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let (rects, texts) = loop {
+        let (rects, texts) = preview_rects(&mut e, preview_tex);
+        if texts.iter().any(|t| t.contains("Zoom unavailable")) {
+            let current_tex = e
+                .library_ui
+                .as_ref()
+                .and_then(|ui| ui.loupe_texture_id_for_tests())
+                .unwrap_or(preview_tex);
+            if current_tex == preview_tex {
+                break (rects, texts);
+            }
+            break preview_rects(&mut e, current_tex);
+        }
+        assert!(
+            Instant::now() < deadline,
+            "offline 1:1 zoom failure never reported: {texts:?}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert!(
+        !rects.is_empty(),
+        "offline photo must still show its Fit preview after 1:1 zoom fails: {texts:?}"
+    );
+    let stage_rect = rects
+        .iter()
+        .copied()
+        .max_by(|a, b| a.width().total_cmp(&b.width()))
+        .unwrap();
+    assert!(
+        stage_rect.width() <= 1200. && stage_rect.height() <= 800.,
+        "offline 1:1 zoom failure must fall back to Fit rather than stretching to 4000x3000: {stage_rect:?}"
     );
 }

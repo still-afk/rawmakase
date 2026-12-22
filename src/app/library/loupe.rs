@@ -848,43 +848,60 @@ impl<
             lib_ui.loupe.regions.release();
             lib_ui.gpu.prune_zoom(&lib_ui.loupe.regions);
         }
+        // Whether the texture drawn right now matches the active stored edit's
+        // geometry: either the Loupe's own preview for this exact stored
+        // identity, or a current (non-renewing) edited grid thumbnail.
+        let own_matches_stored = self
+            .ui
+            .loupe
+            .shown
+            .as_ref()
+            .is_some_and(|s| s.0 == photo.id && s.5.as_deref() == stored.as_deref());
+        let stored_preview_ready = texture.is_some()
+            && (own_matches_stored
+                || (self.has_edited_thumbnail(photo.id) && !self.edit_pending(photo.id)));
         // What Track Eyes shows, looked up before the Loupe's state is held.
         // An online developed photo shown from its stored preview places faces
-        // through `Placing` (`Shows::Rendered`), waiting until the Loupe's own
-        // preview (or an edited thumbnail) is drawn so eyes are never placed on
-        // an uncropped camera fallback. An offline one lacks its original file.
-        let eyes = match (&magnifier, fit) {
-            (Some(m), Some(fit)) if !m.follows() => {
-                if let Some(identity) = stored.as_deref().filter(|_| available) {
-                    if !(own || self.has_edited_thumbnail(photo.id)) {
-                        if self.finds_people() && m.tracks_eyes() {
-                            let wanted = super::people::placing::Wanted {
-                                photo: photo.id,
-                                path: photo.path.clone(),
-                                identity: identity.to_owned(),
-                            };
-                            let _ = self.placing_get(&wanted);
-                            crate::app::view::magnifier::Eyes::Placing
-                        } else if !self.finds_people() {
-                            crate::app::view::magnifier::Eyes::Off
-                        } else {
-                            crate::app::view::magnifier::Eyes::Unread
-                        }
-                    } else {
+        // through `Placing` (`Shows::Rendered`), waiting until a preview of
+        // that exact edit is drawn so eyes are never placed on an uncropped
+        // camera fallback or a stale edit's render. An offline one lacks its
+        // original file.
+        let eyes = match &magnifier {
+            Some(m) if !m.follows() => {
+                if !self.finds_people() {
+                    crate::app::view::magnifier::Eyes::Off
+                } else if !m.tracks_eyes() {
+                    crate::app::view::magnifier::Eyes::Unread
+                } else if let Some(identity) = stored.as_deref().filter(|_| available) {
+                    if !stored_preview_ready {
+                        let wanted = super::people::placing::Wanted {
+                            photo: photo.id,
+                            path: photo.path.clone(),
+                            identity: identity.to_owned(),
+                        };
+                        let _ = self.placing_get(&wanted);
+                        crate::app::view::magnifier::Eyes::Placing
+                    } else if let Some(fit) = fit {
                         self.library_magnifier_eyes(
-                            m.tracks_eyes(),
+                            true,
                             photo.id,
                             fit,
                             super::people::Shows::Rendered(identity),
                         )
-                    }
-                } else {
-                    let shows = if self.loupe_places_faces(photo.id) {
-                        super::people::Shows::AsFound
                     } else {
-                        super::people::Shows::Unplaced("Eyes need the original frame")
-                    };
-                    self.library_magnifier_eyes(m.tracks_eyes(), photo.id, fit, shows)
+                        crate::app::view::magnifier::Eyes::Placing
+                    }
+                } else if !self.loupe_places_faces(photo.id) {
+                    self.library_magnifier_eyes(
+                        true,
+                        photo.id,
+                        fit.unwrap_or(rect),
+                        super::people::Shows::Unplaced("Eyes need the original frame"),
+                    )
+                } else if let Some(fit) = fit {
+                    self.library_magnifier_eyes(true, photo.id, fit, super::people::Shows::AsFound)
+                } else {
+                    crate::app::view::magnifier::Eyes::Placing
                 }
             }
             _ => Default::default(),
@@ -927,7 +944,12 @@ impl<
             lib_ui.loupe.full.filter(|_| own),
             from_file,
         )
-        .or(one_to_one_size.filter(|_| stored.is_some() && has_one_to_one))
+        .or(one_to_one_size.filter(|_| {
+            stored.is_some()
+                && has_one_to_one
+                && stored_preview_ready
+                && !(own_region && regions.error.is_some())
+        }))
         .filter(|_| zoom.on && can_zoom_here);
         let shown = match full {
             Some(full) => {
@@ -1157,9 +1179,7 @@ impl<
         // The faces found, over the photo at Fit.
         if let Some(at) = shown.filter(|_| !zoom.on) {
             if let Some(identity) = stored.as_deref().filter(|_| available) {
-                if (own || self.has_edited_thumbnail(photo.id))
-                    && self.wants_loupe_face_boxes(ui, photo.id, rect)
-                {
+                if stored_preview_ready && self.wants_loupe_face_boxes(ui, photo.id, rect) {
                     let wanted = super::people::placing::Wanted {
                         photo: photo.id,
                         path: photo.path.clone(),

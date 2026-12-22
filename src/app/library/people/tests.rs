@@ -3925,3 +3925,97 @@ fn online_stored_loupe_track_eyes_waits_for_own_preview_before_placing() -> Resu
     );
     Ok(())
 }
+
+/// Stepping onto a stored 1:1 photo while zoomed in and before any texture is
+/// uploaded must keep Track Eyes waiting (`Eyes::Placing`), never flashing
+/// "Finding people is off".
+#[test]
+fn online_stored_loupe_zoomed_track_eyes_never_flashes_finding_people_off() -> Result<()> {
+    use crate::catalog::preview_cache::{PreviewCache, PreviewKind, Previews, Stamp};
+    let (d, path, id) = catalog_of_two_faces()?;
+    let ctx = egui::Context::default();
+    let mut e = editor_of(&path, &ctx)?;
+    e.onboarding.visible = false;
+    e.core.module = crate::app::Module::Library;
+
+    let recipe = crate::model::recipe::Recipe {
+        exposure: 1.,
+        rotation: 1,
+        ..Default::default()
+    };
+    let identity = edit_photo(&mut e, id, &recipe)?;
+    let cache_path = d.path().join("previews.sqlite3");
+    let photo_path = e
+        .core
+        .library
+        .as_ref()
+        .unwrap()
+        .photo(id)
+        .unwrap()
+        .path
+        .clone();
+    let stamp = Stamp::read(&photo_path)?;
+    let mut cache = PreviewCache::open(&cache_path)?;
+    cache.store_sized(
+        &photo_path,
+        &identity,
+        PreviewKind::Standard,
+        &stamp,
+        2048,
+        &image::RgbImage::from_pixel(300, 400, image::Rgb([180, 180, 180])),
+    )?;
+    cache.store_sized(
+        &photo_path,
+        &identity,
+        PreviewKind::OneToOne,
+        &stamp,
+        0,
+        &image::RgbImage::from_pixel(600, 800, image::Rgb([160, 160, 160])),
+    )?;
+    e.core.preview_builds.previews = Previews::new(cache_path.clone());
+    e.library_ui
+        .as_mut()
+        .unwrap()
+        .set_loupe_previews_for_tests(e.core.wake.clone(), Previews::new(cache_path));
+
+    {
+        let mut library = e.library_host().unwrap();
+        library.select(Some(id));
+        library.open_loupe();
+    }
+    e.view.zoom.on = true;
+    e.view.zoom.level = 1.0;
+    e.view.magnifier.on = true;
+    e.view
+        .magnifier
+        .set_mode(crate::app::view::magnifier::Mode::Eyes);
+    e.core.library.as_mut().unwrap().reads_suspended = true;
+
+    let mut output = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::Vec2::new(1200., 800.),
+            )),
+            ..Default::default()
+        },
+        |ui| e.draw(ui),
+    );
+    output.textures_delta.clear();
+    let mut texts = Vec::new();
+    fn collect(shape: &egui::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(t) => out.push(t.galley.text().to_owned()),
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, out)),
+            _ => {}
+        }
+    }
+    for clipped in &output.shapes {
+        collect(&clipped.shape, &mut texts);
+    }
+    assert!(
+        !texts.iter().any(|t| t.contains("Finding people is off")),
+        "Track Eyes must not flash 'Finding people is off' while texture loads: {texts:?}"
+    );
+    Ok(())
+}
