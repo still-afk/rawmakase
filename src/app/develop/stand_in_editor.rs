@@ -211,24 +211,37 @@ fn color_image_from_packed(image: PackedRgba) -> egui::ColorImage {
 }
 
 /// Whether `record` (or raw defaults when `record` has no saved or Lightroom
-/// edit) enables HDR output, so an HDR display keeps live rendering in the Loupe
-/// instead of showing an SDR JPEG preview.
-fn edit_enables_hdr(
+/// edit) requires live rendering in the Loupe: `(hdr_enabled, requires_live)`.
+/// `hdr_enabled` keeps live rendering on an HDR display so it isn't shown from
+/// an SDR JPEG preview; `requires_live` keeps live rendering on any display
+/// (currently RAW edits that render AI Denoise, which preview builds omit).
+fn edit_live_requirements(
     record: &crate::edits::EditRecord,
+    path: &std::path::Path,
     defaults: &crate::raw_defaults::DevelopDefaults,
-) -> bool {
+) -> (bool, bool) {
+    let is_raw = crate::storage::is_raw(path);
     if record.recipe.is_some() {
         return match record.stored_recipe() {
-            Ok(Some(recipe)) => recipe.hdr.enabled,
-            Ok(None) => false,
-            Err(_) => true,
+            Ok(Some(recipe)) => (
+                recipe.hdr.enabled,
+                is_raw && recipe.as_rendered().ai_denoise.renders(),
+            ),
+            Ok(None) => (false, false),
+            Err(_) => (true, true),
         };
     }
     if let Some(text) = record.lightroom() {
         return crate::edits::lightroom_edit(text, &crate::camera_data::Metadata::default(), &[])
-            .map(|(recipe, _)| recipe.hdr.enabled)
-            .unwrap_or(true);
+            .map(|(recipe, _)| {
+                (
+                    recipe.hdr.enabled,
+                    is_raw && recipe.as_rendered().ai_denoise.renders(),
+                )
+            })
+            .unwrap_or((true, true));
     }
+    // Presets (raw defaults) do not carry AI Denoise; only HDR can be set.
     let choice_enables_hdr = |choice: &crate::raw_defaults::DefaultChoice| {
         let crate::raw_defaults::DefaultChoice::Preset { id, .. } = choice else {
             return false;
@@ -245,7 +258,7 @@ fn edit_enables_hdr(
             })
     };
     let settings = defaults.settings();
-    choice_enables_hdr(&settings.master)
+    let hdr = choice_enables_hdr(&settings.master)
         || (settings.camera_overrides
             && settings
                 .cameras
@@ -254,7 +267,8 @@ fn edit_enables_hdr(
         || settings
             .styles
             .iter()
-            .any(|s| choice_enables_hdr(&s.choice))
+            .any(|s| choice_enables_hdr(&s.choice));
+    (hdr, false)
 }
 
 impl Editor {
@@ -351,13 +365,13 @@ impl Editor {
             return;
         }
         let edit = self.edit_identity(id);
-        let (identity, hdr_enabled, valid_edit) = match &edit {
+        let (identity, hdr_enabled, requires_live, valid_edit) = match &edit {
             Some((_, record, identity)) => {
                 let valid = record.recipe.is_none() || record.stored_recipe().is_ok();
-                let hdr = edit_enables_hdr(record, self.core.raw_defaults());
-                (identity.clone(), hdr, valid)
+                let (hdr, live) = edit_live_requirements(record, &path, self.core.raw_defaults());
+                (identity.clone(), hdr, live, valid)
             }
-            None => (String::new(), false, false),
+            None => (String::new(), false, false, false),
         };
         let cache = self.core.preview_builds.previews.open().ok();
         let kept = |p: &std::path::Path, ident: &str, kind: PreviewKind| {
@@ -379,7 +393,6 @@ impl Editor {
         } else {
             None
         };
-        let has_one_to_one = one_to_one_size.is_some();
         let next = next_candidate
             .as_ref()
             .and_then(|(next_id, next_path, _, next_unsaved)| {
@@ -390,7 +403,9 @@ impl Editor {
                 if next_record.recipe.is_some() && next_record.stored_recipe().is_err() {
                     return None;
                 }
-                if hdr_display && edit_enables_hdr(&next_record, self.core.raw_defaults()) {
+                let (next_hdr, next_live) =
+                    edit_live_requirements(&next_record, next_path, self.core.raw_defaults());
+                if next_live || (hdr_display && next_hdr) {
                     return None;
                 }
                 let next_cached = kept(next_path, &next_identity, PreviewKind::Standard)
@@ -404,9 +419,9 @@ impl Editor {
             edit_stamp,
             identity,
             has_standard,
-            has_one_to_one,
             one_to_one_size,
             hdr_enabled,
+            requires_live,
             standard_failed: false,
             one_to_one_failed: false,
             use_stored: false,

@@ -192,6 +192,11 @@ impl LibraryUi {
         self.loupe.regions.lens.is_some()
     }
 
+    #[cfg(test)]
+    pub(in crate::app) fn loupe_texture_id_for_tests(&self) -> Option<egui::TextureId> {
+        self.loupe.texture().map(|t| t.id())
+    }
+
     /// Applies deferred invalidation signals recorded by headless [`LibraryCore`]
     /// operations so `egui` widgets and texture caches stay in sync.
     pub(in crate::app) fn sync(&mut self, core: &mut LibraryCore) {

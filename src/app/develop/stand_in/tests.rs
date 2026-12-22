@@ -421,7 +421,7 @@ fn online_raw_loupe_uses_current_standard_preview_without_opening_develop() {
     e.core.library.as_mut().unwrap().forget_loupe_stored();
     e.loupe_stored_preview();
     let stored = e.core.library.as_ref().unwrap().loupe_stored().unwrap();
-    assert!(stored.has_standard && !stored.has_one_to_one && stored.use_stored);
+    assert!(stored.has_standard && stored.one_to_one_size.is_none() && stored.use_stored);
     assert_eq!(stored.next.as_ref().map(|(id, ..)| *id), Some(ids[1]));
     assert_eq!(e.core.library.as_ref().unwrap().loupe_develops(), None);
 
@@ -619,7 +619,7 @@ fn online_raw_loupe_falls_back_to_develop_when_stored_preview_fails_to_load() {
     e.loupe_stored_preview();
     assert_eq!(e.core.library.as_ref().unwrap().loupe_develops(), None);
     let stored = e.core.library.as_ref().unwrap().loupe_stored().unwrap();
-    assert!(stored.has_standard && stored.has_one_to_one && stored.next.is_none());
+    assert!(stored.has_standard && stored.one_to_one_size.is_some() && stored.next.is_none());
 
     let deadline = Instant::now() + Duration::from_secs(10);
     while e.core.library.as_ref().unwrap().loupe_develops().is_none() {
@@ -849,5 +849,206 @@ fn online_raw_loupe_magnifier_at_fit_uses_one_to_one_and_falls_back_on_read_fail
             .loupe_stored()
             .unwrap()
             .one_to_one_failed
+    );
+}
+
+#[test]
+fn online_raw_loupe_with_ai_denoise_renders_live_even_with_cached_previews() {
+    let (_dir, mut e, ids, cache) = editor(&["a.ARW", "b.ARW"]);
+    e.onboarding.visible = false;
+    e.core.module = crate::app::Module::Library;
+
+    let save_ai = |e: &mut Editor, id: PhotoId, enabled: bool, amount: f32, detail: bool| {
+        let path = e
+            .core
+            .library
+            .as_ref()
+            .unwrap()
+            .photo(id)
+            .unwrap()
+            .path
+            .clone();
+        let mut recipe = crate::model::recipe::Recipe {
+            exposure: 0.25,
+            ..Default::default()
+        };
+        recipe.ai_denoise.enabled = enabled;
+        recipe.ai_denoise.amount = amount;
+        recipe.panels.set(
+            crate::model::panels::Panel::Detail,
+            if detail {
+                crate::model::panels::PanelState::On
+            } else {
+                crate::model::panels::PanelState::Off
+            },
+        );
+        e.core
+            .library
+            .as_mut()
+            .unwrap()
+            .session
+            .save_edit(
+                id,
+                &path,
+                &crate::storage::Identity::read(&path).unwrap(),
+                &recipe,
+                &Default::default(),
+                crate::catalog::HistoryUpdate::Keep,
+            )
+            .unwrap();
+    };
+
+    // Enable AI Denoise on photo 0 and store both Standard and 1:1 previews.
+    save_ai(&mut e, ids[0], true, 0.5, true);
+    store_kind(&e, &cache, ids[0], PreviewKind::Standard, (80, 60), 180);
+    store_kind(&e, &cache, ids[0], PreviewKind::OneToOne, (300, 200), 160);
+    // Also give neighbor photo 1 AI Denoise + Standard preview.
+    save_ai(&mut e, ids[1], true, 0.5, true);
+    store_kind(&e, &cache, ids[1], PreviewKind::Standard, (80, 60), 120);
+
+    {
+        let mut library = e.library_host().unwrap();
+        library.select(Some(ids[0]));
+        library.open_loupe();
+    }
+    e.loupe_stored_preview();
+    let stored = e.core.library.as_ref().unwrap().loupe_stored().unwrap();
+    assert!(stored.requires_live);
+    assert!(!stored.use_stored);
+    assert!(
+        stored.next.is_none(),
+        "AI-denoised neighbor must not be prefetched for stored Loupe"
+    );
+    assert_eq!(
+        e.core.library.as_ref().unwrap().loupe_develops(),
+        Some(ids[0])
+    );
+
+    // Re-syncing mode (zoom/magnifier/HDR changes) must never re-enable stored
+    // mode for an AI-denoised online RAW.
+    e.sync_loupe_stored_mode();
+    assert_eq!(
+        e.core.library.as_ref().unwrap().loupe_develops(),
+        Some(ids[0])
+    );
+
+    // When offline, the photo still keeps its stored identity so the Loupe can
+    // display the cached preview.
+    e.core
+        .library
+        .as_mut()
+        .unwrap()
+        .availability
+        .set_available(Default::default());
+    e.loupe_stored_preview();
+    let stored = e.core.library.as_ref().unwrap().loupe_stored().unwrap();
+    assert!(!stored.available);
+    assert!(stored.identity().is_some());
+    assert_eq!(e.core.library.as_ref().unwrap().loupe_develops(), None);
+
+    // Bring it back online with Detail switched off (AI Denoise no longer
+    // renders): the stored preview is eligible again.
+    let mut avail = std::collections::HashSet::new();
+    for id in &ids {
+        avail.insert(
+            e.core
+                .library
+                .as_ref()
+                .unwrap()
+                .photo(*id)
+                .unwrap()
+                .path
+                .clone(),
+        );
+    }
+    e.core
+        .library
+        .as_mut()
+        .unwrap()
+        .availability
+        .set_available(avail);
+    save_ai(&mut e, ids[0], true, 0.5, false);
+    store_kind(&e, &cache, ids[0], PreviewKind::Standard, (80, 60), 180);
+    e.loupe_stored_preview();
+    let stored = e.core.library.as_ref().unwrap().loupe_stored().unwrap();
+    assert!(!stored.requires_live);
+    assert!(stored.use_stored);
+    assert_eq!(e.core.library.as_ref().unwrap().loupe_develops(), None);
+}
+
+#[test]
+fn online_raw_loupe_zoom_keeps_preview_drawn_before_region_finishes() {
+    fn drawn_textures(e: &mut Editor) -> Vec<egui::TextureId> {
+        fn collect(shape: &egui::Shape, out: &mut Vec<egui::TextureId>) {
+            match shape {
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, out)),
+                other => out.push(other.texture_id()),
+            }
+        }
+        let ctx = e.context.clone();
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::Vec2::new(1200., 800.),
+                )),
+                ..Default::default()
+            },
+            |ui| e.draw(ui),
+        );
+        output.textures_delta.clear();
+        let mut ids = Vec::new();
+        for clipped in &output.shapes {
+            collect(&clipped.shape, &mut ids);
+        }
+        ids
+    }
+
+    let (_dir, mut e, ids, cache) = editor(&["a.ARW"]);
+    e.onboarding.visible = false;
+    e.core.module = crate::app::Module::Library;
+    store_kind(&e, &cache, ids[0], PreviewKind::Standard, (80, 60), 180);
+    store_kind(&e, &cache, ids[0], PreviewKind::OneToOne, (400, 300), 160);
+    {
+        let mut library = e.library_host().unwrap();
+        library.select(Some(ids[0]));
+        library.open_loupe();
+    }
+    // Load the Standard preview at Fit so `ui.loupe` holds its own texture.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let preview_tex = loop {
+        let _ = draw_library_frame(&mut e);
+        if let Some(id) = e
+            .library_ui
+            .as_ref()
+            .and_then(|ui| ui.loupe_texture_id_for_tests())
+        {
+            break id;
+        }
+        assert!(Instant::now() < deadline, "Standard preview never loaded");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(
+        e.library_ui
+            .as_ref()
+            .and_then(|ui| ui.loupe_regions_full_for_tests()),
+        None
+    );
+
+    // Suspend background reads so the 1:1 region read has not populated
+    // `regions.full` yet, then toggle zoom on: the Standard preview must stay
+    // drawn using `one_to_one_size` instead of blanking out.
+    e.core.library.as_mut().unwrap().reads_suspended = true;
+    e.set_zoom(1.0);
+    let textures = drawn_textures(&mut e);
+    assert_eq!(
+        e.library_ui
+            .as_ref()
+            .and_then(|ui| ui.loupe_regions_full_for_tests()),
+        None
+    );
+    assert!(
+        textures.contains(&preview_tex),
+        "zooming an online stored 1:1 photo must keep its preview drawn while regions.full loads"
     );
 }

@@ -66,14 +66,17 @@ pub struct LoupeStored {
     pub identity: String,
     /// Whether a current Standard preview is cached for `(path, identity)`.
     pub has_standard: bool,
-    /// Whether a current 1:1 preview is cached for `(path, identity)`.
-    pub has_one_to_one: bool,
-    /// Pixel dimensions of the cached 1:1 preview when present, used to compute
-    /// Fit zoom accurately at Fit before any zoomed region is decoded.
+    /// Pixel dimensions of the cached 1:1 preview when present, used to serve
+    /// zoomed/magnified views and to compute Fit zoom accurately before any
+    /// zoomed region is decoded.
     pub one_to_one_size: Option<[u32; 2]>,
     /// Whether the photo's edit enables HDR output (so an HDR display renders
     /// live instead of showing an SDR JPEG preview).
     pub hdr_enabled: bool,
+    /// Whether the photo's edit requires live Develop rendering on any display
+    /// (for example, a RAW edit that renders AI Denoise, which preview builds
+    /// omit).
+    pub requires_live: bool,
     /// Whether loading the stored Standard preview failed after lookup (evicted
     /// or corrupt), forcing live fallback for an online photo.
     pub standard_failed: bool,
@@ -103,16 +106,16 @@ impl LoupeStored {
     fn can_show_fit(&self) -> bool {
         !self.identity.is_empty()
             && ((self.has_standard && !self.standard_failed)
-                || (self.has_one_to_one && !self.one_to_one_failed))
+                || (self.one_to_one_size.is_some() && !self.one_to_one_failed))
     }
     /// Whether a cached 1:1 preview is available to zoom or magnify in the Loupe.
     pub fn can_zoom_stored(&self) -> bool {
-        !self.identity.is_empty() && self.has_one_to_one && !self.one_to_one_failed
+        !self.identity.is_empty() && self.one_to_one_size.is_some() && !self.one_to_one_failed
     }
     /// Whether an online developed photo can be served by the Loupe's own viewer
     /// without opening Develop's live pipeline.
     pub fn can_serve_online(&self, needs_one_to_one: bool, hdr_display: bool) -> bool {
-        if self.hdr_enabled && hdr_display {
+        if self.requires_live || (self.hdr_enabled && hdr_display) {
             return false;
         }
         if needs_one_to_one {
