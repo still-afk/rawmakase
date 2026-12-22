@@ -274,6 +274,7 @@ impl Loupe {
         self.next_ticket();
         if !same_photo {
             self.texture = None;
+            self.shown = None;
             self.full = None;
             self.state = State::Loading;
         }
@@ -849,17 +850,18 @@ impl<
             lib_ui.gpu.prune_zoom(&lib_ui.loupe.regions);
         }
         // Whether the texture drawn right now matches the active stored edit's
-        // geometry: either the Loupe's own preview for this exact stored
-        // identity, or a current (non-renewing) edited grid thumbnail.
-        let own_matches_stored = self
-            .ui
-            .loupe
-            .shown
-            .as_ref()
-            .is_some_and(|s| s.0 == photo.id && s.5.as_deref() == stored.as_deref());
-        let stored_preview_ready = texture.is_some()
-            && (own_matches_stored
-                || (self.has_edited_thumbnail(photo.id) && !self.edit_pending(photo.id)));
+        // geometry: when `own` is drawn, the Loupe's own preview must be for
+        // this exact photo, path and stored identity; otherwise the grid
+        // fallback must be a current (non-renewing) edited thumbnail.
+        let own_matches_stored = own
+            && self.ui.loupe.shown.as_ref().is_some_and(|s| {
+                s.0 == photo.id && s.1 == photo.path && s.5.as_deref() == stored.as_deref()
+            });
+        let stored_preview_ready = if own {
+            own_matches_stored
+        } else {
+            texture.is_some() && self.has_edited_thumbnail(photo.id) && !self.edit_pending(photo.id)
+        };
         // What Track Eyes shows, looked up before the Loupe's state is held.
         // An online developed photo shown from its stored preview places faces
         // through `Placing` (`Shows::Rendered`), waiting until a preview of
@@ -1030,21 +1032,29 @@ impl<
             .filter(|m| can_zoom_here && !strip_other && !(m.follows() && response.dragged()))
         {
             let source = super::zoom::Source::stored_or_file(stored.as_deref(), photo.orientation);
+            let lens_unreadable = regions.lens_unreadable(photo.id, &photo.path, &source);
             let size = regions
                 .full
-                .filter(|_| regions.reads(photo.id, &photo.path, &source))
-                .or(one_to_one_size)
+                .filter(|_| regions.reads(photo.id, &photo.path, &source) && !lens_unreadable)
+                .or(one_to_one_size.filter(|_| {
+                    stored.is_some()
+                        && has_one_to_one
+                        && !lens_unreadable
+                        && !(own_region && regions.error.is_some())
+                }))
                 .or(lib_ui
                     .loupe
                     .full
                     .filter(|_| own && from_file)
                     .map(|(w, h)| [w, h]));
-            let lens_unreadable = regions.lens_unreadable(photo.id, &photo.path, &source);
             // The wheel over the lens sets its level, at any zoom: the Loupe pans
             // by drag alone. Until the photo shows and its size is known (or while
-            // Track Eyes is still computing edited geometry), the parked loupe
-            // stays where it was and only its glass waits.
-            if eyes == crate::app::view::magnifier::Eyes::Placing {
+            // Track Eyes is still computing edited geometry, or a stored render
+            // hasn't replaced an unedited fallback yet), the parked loupe stays
+            // where it was and only its glass waits.
+            if eyes == crate::app::view::magnifier::Eyes::Placing
+                || (stored.is_some() && !stored_preview_ready && !read_failed && !lens_unreadable)
+            {
                 magnifier.wait(ui, rect, minimap, people);
             } else {
                 match shown.zip(size) {
