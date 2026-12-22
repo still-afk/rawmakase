@@ -237,7 +237,12 @@ fn edit_enables_hdr(
             .presets()
             .iter()
             .find(|p| p.id == *id)
-            .is_none_or(|p| p.settings.get("HDREditMode").is_some_and(|v| v == "1"))
+            .is_none_or(|p| {
+                p.settings
+                    .get("HDREditMode")
+                    .and_then(|v| v.trim().parse::<f32>().ok())
+                    == Some(1.)
+            })
     };
     let settings = defaults.settings();
     choice_enables_hdr(&settings.master)
@@ -324,14 +329,22 @@ impl Editor {
             .filter(|&n| n != id)
             .and_then(|n| library.photo(n))
             .filter(|next| library.develops(next))
-            .map(|next| (next.id, next.path.clone()));
+            .map(|next| {
+                let next_stamp = library
+                    .session
+                    .catalog()
+                    .edit_stamp(next.id)
+                    .unwrap_or_default();
+                let next_unsaved = self.loupe_photo_has_unsaved_edit(next.id);
+                (next.id, next.path.clone(), next_stamp, next_unsaved)
+            });
         let same = library.loupe_stored().is_some_and(|s| {
             s.photo == id
                 && s.path == path
                 && s.available == available
                 && s.edit_stamp == edit_stamp
-                && s.next.as_ref().map(|(nid, npath, _)| (*nid, npath))
-                    == next_candidate.as_ref().map(|(nid, npath)| (*nid, npath))
+                && s.next_checked == next_candidate
+                && s.next_hdr_display == hdr_display
         });
         if same {
             self.sync_loupe_stored_mode();
@@ -355,22 +368,35 @@ impl Editor {
                     .unwrap_or(false)
         };
         let has_standard = valid_edit && kept(&path, &identity, PreviewKind::Standard);
-        let has_one_to_one = valid_edit && kept(&path, &identity, PreviewKind::OneToOne);
-        let next = next_candidate.and_then(|(next_id, next_path)| {
-            if self.loupe_photo_has_unsaved_edit(next_id) {
-                return None;
-            }
-            let (_, next_record, next_identity) = self.edit_identity(next_id)?;
-            if next_record.recipe.is_some() && next_record.stored_recipe().is_err() {
-                return None;
-            }
-            if hdr_display && edit_enables_hdr(&next_record, self.core.raw_defaults()) {
-                return None;
-            }
-            let next_cached = kept(&next_path, &next_identity, PreviewKind::Standard)
-                || kept(&next_path, &next_identity, PreviewKind::OneToOne);
-            next_cached.then_some((next_id, next_path, next_identity))
-        });
+        let one_to_one_size = if valid_edit && !identity.is_empty() {
+            cache
+                .as_ref()
+                .and_then(|c| {
+                    c.sized_cached_dimensions(&path, &identity, PreviewKind::OneToOne, 0)
+                        .ok()
+                })
+                .flatten()
+        } else {
+            None
+        };
+        let has_one_to_one = one_to_one_size.is_some();
+        let next = next_candidate
+            .as_ref()
+            .and_then(|(next_id, next_path, _, next_unsaved)| {
+                if *next_unsaved {
+                    return None;
+                }
+                let (_, next_record, next_identity) = self.edit_identity(*next_id)?;
+                if next_record.recipe.is_some() && next_record.stored_recipe().is_err() {
+                    return None;
+                }
+                if hdr_display && edit_enables_hdr(&next_record, self.core.raw_defaults()) {
+                    return None;
+                }
+                let next_cached = kept(next_path, &next_identity, PreviewKind::Standard)
+                    || kept(next_path, &next_identity, PreviewKind::OneToOne);
+                next_cached.then_some((*next_id, next_path.clone(), next_identity))
+            });
         let mut stored = LoupeStored {
             photo: id,
             path,
@@ -379,10 +405,13 @@ impl Editor {
             identity,
             has_standard,
             has_one_to_one,
+            one_to_one_size,
             hdr_enabled,
             standard_failed: false,
             one_to_one_failed: false,
             use_stored: false,
+            next_checked: next_candidate,
+            next_hdr_display: hdr_display,
             next,
         };
         stored.use_stored =

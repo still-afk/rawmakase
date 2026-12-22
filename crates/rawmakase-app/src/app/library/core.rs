@@ -68,6 +68,9 @@ pub struct LoupeStored {
     pub has_standard: bool,
     /// Whether a current 1:1 preview is cached for `(path, identity)`.
     pub has_one_to_one: bool,
+    /// Pixel dimensions of the cached 1:1 preview when present, used to compute
+    /// Fit zoom accurately at Fit before any zoomed region is decoded.
+    pub one_to_one_size: Option<[u32; 2]>,
     /// Whether the photo's edit enables HDR output (so an HDR display renders
     /// live instead of showing an SDR JPEG preview).
     pub hdr_enabled: bool,
@@ -80,6 +83,12 @@ pub struct LoupeStored {
     /// Whether this online developed photo should currently be drawn by the
     /// Loupe's own viewer rather than Develop's live viewport.
     pub use_stored: bool,
+    /// The neighbor lookup inputs checked when computing [`Self::next`]:
+    /// `(photo, path, edit_stamp, has_unsaved)`. Kept separately from `next` so
+    /// a neighbor without a cached preview doesn't miss the cache every frame.
+    pub next_checked: Option<(PhotoId, PathBuf, u64, bool)>,
+    /// Whether an HDR display was active when [`Self::next`] was evaluated.
+    pub next_hdr_display: bool,
     /// The next photo in the direction of travel, when it also has a current
     /// stored preview ready for background prefetch.
     pub next: Option<(PhotoId, PathBuf, String)>,
@@ -1460,6 +1469,14 @@ impl LibraryCore {
             badges.1.remove(id);
         }
         *self.filter_usage_counts_cache.borrow_mut() = None;
+        if self.loupe_stored.as_ref().is_some_and(|s| {
+            ids.contains(&s.photo)
+                || s.next_checked
+                    .as_ref()
+                    .is_some_and(|(nid, ..)| ids.contains(nid))
+        }) {
+            self.loupe_stored = None;
+        }
     }
     /// Edits of `ids` were saved: whether each is edited, for the filter bar's
     /// Edit attribute, is read again the next time the Library is drawn
@@ -2385,7 +2402,6 @@ impl LibraryCore {
         self.screen.set_display(display.clone());
         self.cache.set_display(display);
         self.ui_signals.gpu_prune_previews = true;
-        self.loupe_stored = None;
         self.ui_signals.gpu_prune_screen = true;
         self.ui_signals.gpu_prune_zoom = true;
     }

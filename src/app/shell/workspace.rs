@@ -2090,6 +2090,13 @@ impl Editor {
         if survey && chrome {
             self.library_survey_toolbar(ui);
         }
+        // A toolbar click may have just opened the Loupe from Grid, Compare or
+        // Survey: resolve its stored-preview lookup before drawing the view.
+        let now_loupe = self.core.library.as_ref().is_some_and(|l| l.loupe_open());
+        if now_loupe && !loupe {
+            self.loupe_stored_preview();
+        }
+        let loupe = now_loupe;
         let photo_area = ui.available_rect_before_wrap().shrink(PHOTO_MARGIN);
         let magnify = self.view.magnifier.on && self.magnifier_blocked().is_none();
         // A photo developed in the Loupe glides in `viewport_ui`, once a frame.
@@ -2116,9 +2123,15 @@ impl Editor {
                     self.view.minimap.corner,
                     self.view.backdrop,
                 );
+                let opened_loupe_in_grid = !loupe && l.loupe_open();
                 let develops = l.loupe_develops();
                 self.take_library_messages();
-                if let Some(id) = develops {
+                if opened_loupe_in_grid {
+                    // Grid/Compare/Survey already consumed the panel this frame;
+                    // repaint so the next frame resolves `loupe_stored_preview`
+                    // and draws the Loupe cleanly at full height.
+                    ui.ctx().request_repaint();
+                } else if let Some(id) = develops {
                     self.loupe_viewport(ui, id);
                 } else if loupe && self.view.zoom.on {
                     self.raster_minimap(ui, photo_area);

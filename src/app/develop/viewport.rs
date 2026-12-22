@@ -281,7 +281,7 @@ impl Editor {
             std::time::Duration::from_millis(500);
         let failure = self.placeholder_failure();
         if failure.is_none()
-            && self.preview.stand_in.is_some()
+            && drawn.is_some_and(|p| p.stored)
             && let Some(elapsed) = self.core.document.load_elapsed()
             && elapsed < STAND_IN_LOADING_BADGE_DELAY
         {

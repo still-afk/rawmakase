@@ -653,23 +653,6 @@ impl<
             self.ui.loupe.idle();
             return Action::None;
         }
-        let (rect, response) =
-            ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
-        let fill = crate::app::view::backdrop::fill(backdrop, &palette);
-        ui.painter().rect_filled(rect, 0., fill);
-        if let Some(m) = magnifier.as_deref_mut() {
-            m.note_backdrop(ui, rect, fill);
-        }
-        // A right click anywhere chooses the backdrop, on the photo too, as
-        // nothing else takes it there.
-        let action = crate::app::view::backdrop::menu(&response, backdrop)
-            .map_or(Action::None, Action::Backdrop);
-        let ppp = ui.ctx().pixels_per_point();
-        // The photo fits within the margin, as drawn below.
-        self.ui.loupe.view = rect
-            .shrink(crate::app::shell::workspace::PHOTO_MARGIN)
-            .size()
-            * ppp;
         let available = self.is_available(&photo.path);
         // A developed photo (offline, or online with a current stored preview)
         // reads its stored Standard / 1:1 preview instead of decoding the file.
@@ -682,9 +665,10 @@ impl<
             .and_then(|s| s.identity())
             .map(str::to_owned);
         let has_one_to_one = stored_entry.is_some_and(|s| s.can_zoom_stored());
-        // If an online stored preview turns out to be evicted or corrupt on
-        // read, mark it failed and hand back to Develop's live viewport without
-        // surfacing a spurious error toast.
+        // Check online stored-preview load failures BEFORE allocating the stage
+        // rect so fallback hands the full CentralPanel rect straight to
+        // Develop's `loupe_viewport` on this frame without surfacing a spurious
+        // error toast.
         if available && let Some(identity) = stored.as_deref() {
             let fit_failed = matches!(self.ui.loupe.state, State::Failed(_))
                 && self
@@ -694,17 +678,16 @@ impl<
                     .as_ref()
                     .is_some_and(|r| r.0 == photo.id && r.3.as_deref() == Some(identity));
             if fit_failed {
+                // `stored()` already tries Standard then falls back to 1:1, so
+                // a Fit read failure means neither cached preview could be read.
                 if let Some(entry) = self.loupe_stored_mut() {
-                    if entry.has_standard {
-                        entry.standard_failed = true;
-                    } else {
-                        entry.one_to_one_failed = true;
-                    }
+                    entry.standard_failed = true;
+                    entry.one_to_one_failed = true;
                     entry.use_stored = false;
                 }
                 self.ui.loupe.reset();
                 ui.ctx().request_repaint();
-                return action;
+                return Action::None;
             }
             let source = super::zoom::Source::Stored(identity.to_owned());
             let zoom_failed = (zoom.on || magnifier.is_some())
@@ -722,9 +705,26 @@ impl<
                 }
                 self.ui.loupe.regions.release();
                 ui.ctx().request_repaint();
-                return action;
+                return Action::None;
             }
         }
+        let (rect, response) =
+            ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
+        let fill = crate::app::view::backdrop::fill(backdrop, &palette);
+        ui.painter().rect_filled(rect, 0., fill);
+        if let Some(m) = magnifier.as_deref_mut() {
+            m.note_backdrop(ui, rect, fill);
+        }
+        // A right click anywhere chooses the backdrop, on the photo too, as
+        // nothing else takes it there.
+        let action = crate::app::view::backdrop::menu(&response, backdrop)
+            .map_or(Action::None, Action::Backdrop);
+        let ppp = ui.ctx().pixels_per_point();
+        // The photo fits within the margin, as drawn below.
+        self.ui.loupe.view = rect
+            .shrink(crate::app::shell::workspace::PHOTO_MARGIN)
+            .size()
+            * ppp;
         let from_file = available && stored.is_none();
         let view = self.ui.loupe.view;
         let view = [view.x as u32, view.y as u32];
@@ -974,6 +974,9 @@ impl<
         if magnifier.is_some() && response.dragged() {
             crate::app::view::magnifier::hide_cue(ui.ctx());
         }
+        if magnifier.is_some() && !can_zoom_here && available {
+            ui.ctx().request_repaint();
+        }
         if let Some(magnifier) = magnifier
             .as_deref_mut()
             .filter(|m| can_zoom_here && !strip_other && !(m.follows() && response.dragged()))
@@ -1108,7 +1111,9 @@ impl<
         // The faces found, over the photo at Fit.
         if let Some(at) = shown.filter(|_| !zoom.on) {
             if let Some(identity) = stored.as_deref().filter(|_| available) {
-                if self.finds_people() {
+                if (own || self.has_edited_thumbnail(photo.id))
+                    && self.wants_loupe_face_boxes(ui, photo.id, rect)
+                {
                     let wanted = super::people::placing::Wanted {
                         photo: photo.id,
                         path: photo.path.clone(),
@@ -1161,6 +1166,7 @@ impl<C: std::ops::Deref<Target = super::LibraryCore>, U: std::ops::Deref<Target 
         if !self.ui.loupe.holds(active) {
             return None;
         }
+        let stored_shown = self.ui.loupe.shown.as_ref().is_some_and(|k| k.5.is_some());
         let (w, h) = self
             .ui
             .loupe
@@ -1168,7 +1174,41 @@ impl<C: std::ops::Deref<Target = super::LibraryCore>, U: std::ops::Deref<Target 
             .full
             .filter(|_| self.ui.loupe.regions.photo == Some(active))
             .map(|[w, h]| (w, h))
-            .or(self.ui.loupe.full)?;
+            .or_else(|| {
+                if !stored_shown {
+                    return self.ui.loupe.full;
+                }
+                // A Standard preview is smaller than the full photo: prefer the
+                // cached 1:1 preview's exact dimensions, else scale the preview
+                // shape up to the catalog's recorded full long edge.
+                if let Some([w, h]) = self
+                    .loupe_stored
+                    .as_ref()
+                    .filter(|s| s.photo == active)
+                    .and_then(|s| s.one_to_one_size)
+                {
+                    return Some((w, h));
+                }
+                let shape = self.ui.loupe.full?;
+                let catalog_long = self
+                    .session
+                    .catalog()
+                    .photo_info(active)
+                    .ok()
+                    .flatten()
+                    .and_then(|info| info.dimensions)
+                    .map(|(w, h)| w.max(h))
+                    .filter(|&long| long > shape.0.max(shape.1));
+                catalog_long
+                    .and_then(|long| {
+                        crate::app::view::magnifier::stand_in_size(
+                            long,
+                            egui::vec2(shape.0 as f32, shape.1 as f32),
+                        )
+                    })
+                    .map(|[w, h]| (w, h))
+                    .or(Some(shape))
+            })?;
         let view = self.ui.loupe.view;
         Some((view.x / w as f32).min(view.y / h as f32))
     }

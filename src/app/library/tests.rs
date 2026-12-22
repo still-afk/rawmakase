@@ -4557,10 +4557,13 @@ fn loupe_keeps_an_offline_photo_shown_when_a_resize_fails() -> Result<()> {
         identity: "gone".into(),
         has_standard: false,
         has_one_to_one: false,
+        one_to_one_size: None,
         hdr_enabled: false,
         standard_failed: false,
         one_to_one_failed: false,
         use_stored: false,
+        next_checked: None,
+        next_hdr_display: false,
         next: None,
     }));
     frame(&mut library, 1250.);

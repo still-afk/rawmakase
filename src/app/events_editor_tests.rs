@@ -745,6 +745,15 @@ fn loading_badge_waits_briefly_when_standard_stand_in_is_shown() {
         !immediate.contains(&"Loading photo…".to_string()),
         "fast open over a current Standard preview should not flash the badge: {immediate:?}"
     );
+    // Zoomed in before `zoom_geometry()` arrives, no stand-in is painted on
+    // screen, so the badge must not be suppressed over a blank viewport.
+    editor.view.zoom.on = true;
+    let zoomed_blank = painted_texts(&mut editor, &ctx);
+    assert!(
+        zoomed_blank.contains(&"Loading photo…".to_string()),
+        "blank zoomed viewport must still show the loading badge immediately: {zoomed_blank:?}"
+    );
+    editor.view.zoom.on = false;
     editor
         .core
         .document

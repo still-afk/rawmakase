@@ -169,6 +169,10 @@ impl LibraryUi {
         self.loupe.forget_stored();
     }
 
+    pub(super) fn loupe_renew(&mut self, path: &std::path::Path) {
+        self.loupe.renew(path);
+    }
+
     #[cfg(test)]
     pub(in crate::app) fn set_loupe_previews_for_tests(
         &mut self,

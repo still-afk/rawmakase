@@ -392,14 +392,36 @@ impl Editor {
                 && let Some(mut host) = self.library_host()
             {
                 host.compare_one_to_one_built(done.item.photo);
-                host.forget_loupe_stored();
+                let touches_loupe = host.loupe_stored().is_none_or(|s| {
+                    s.photo == done.item.photo
+                        || s.path == done.item.path
+                        || s.next_checked.as_ref().is_some_and(|(nid, npath, ..)| {
+                            *nid == done.item.photo || *npath == done.item.path
+                        })
+                });
+                if touches_loupe {
+                    host.forget_loupe_stored();
+                    if matches!(done.outcome, Outcome::Built(_)) {
+                        host.ui.loupe_renew(&done.item.path);
+                    }
+                }
             }
             if done.item.kind == PreviewKind::Standard
                 && matches!(done.outcome, Outcome::Built(_))
                 && let Some(mut host) = self.library_host()
             {
                 host.hover_lens_standard_built(done.item.photo);
-                host.forget_loupe_stored();
+                let touches_loupe = host.loupe_stored().is_none_or(|s| {
+                    s.photo == done.item.photo
+                        || s.path == done.item.path
+                        || s.next_checked.as_ref().is_some_and(|(nid, npath, ..)| {
+                            *nid == done.item.photo || *npath == done.item.path
+                        })
+                });
+                if touches_loupe {
+                    host.forget_loupe_stored();
+                    host.ui.loupe_renew(&done.item.path);
+                }
             }
             if let Outcome::Built(Some(thumbnail)) = done.outcome {
                 self.show_built(&done.item, &thumbnail);

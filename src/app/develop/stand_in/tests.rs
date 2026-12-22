@@ -592,10 +592,25 @@ fn online_raw_loupe_falls_back_to_develop_on_edit_change_unsaved_edit_and_hdr() 
 
 #[test]
 fn online_raw_loupe_falls_back_to_develop_when_stored_preview_fails_to_load() {
-    let (_dir, mut e, ids, cache) = editor(&["a.ARW"]);
+    let (dir, mut e, ids, cache) = editor(&["a.ARW", "b.ARW"]);
     e.onboarding.visible = false;
     e.core.module = crate::app::Module::Library;
+    // Store both Standard and 1:1 previews for photo 0 (and nothing for neighbor
+    // photo 1) so we exercise: (a) `set_display` preserving `loupe_stored`,
+    // (b) `same` hitting the cache even when the neighbor has no preview, and
+    // (c) `fit_failed` falling back cleanly without looping even when both
+    // `has_standard` and `has_one_to_one` were true and rows remain in the
+    // lookup cache.
     store(&e, &cache, ids[0], 180);
+    store_kind(&e, &cache, ids[0], PreviewKind::OneToOne, (300, 200), 160);
+    // Point Loupe's worker at an empty preview database so `loupe_stored_preview`
+    // sees both previews present while `stored()` fails on read.
+    let empty_cache = dir.path().join("empty-previews.sqlite3");
+    PreviewCache::open(&empty_cache).unwrap();
+    e.library_ui.as_mut().unwrap().set_loupe_previews_for_tests(
+        e.core.wake.clone(),
+        crate::catalog::preview_cache::Previews::new(empty_cache),
+    );
     {
         let mut library = e.library_host().unwrap();
         library.select(Some(ids[0]));
@@ -603,22 +618,8 @@ fn online_raw_loupe_falls_back_to_develop_when_stored_preview_fails_to_load() {
     }
     e.loupe_stored_preview();
     assert_eq!(e.core.library.as_ref().unwrap().loupe_develops(), None);
-
-    // Evict the cached Standard preview right after the lookup, simulating LRU
-    // eviction or corruption before the Loupe worker reads it.
-    let path = e
-        .core
-        .library
-        .as_ref()
-        .unwrap()
-        .photo(ids[0])
-        .unwrap()
-        .path
-        .clone();
-    PreviewCache::open(&cache)
-        .unwrap()
-        .discard(&[path], PreviewKind::Standard)
-        .unwrap();
+    let stored = e.core.library.as_ref().unwrap().loupe_stored().unwrap();
+    assert!(stored.has_standard && stored.has_one_to_one && stored.next.is_none());
 
     let deadline = Instant::now() + Duration::from_secs(10);
     while e.core.library.as_ref().unwrap().loupe_develops().is_none() {
@@ -633,9 +634,143 @@ fn online_raw_loupe_falls_back_to_develop_when_stored_preview_fails_to_load() {
         e.core.library.as_ref().unwrap().loupe_develops(),
         Some(ids[0])
     );
+    let stored = e.core.library.as_ref().unwrap().loupe_stored().unwrap();
+    assert!(stored.standard_failed && stored.one_to_one_failed);
+    // Drawing another frame must keep the failure flags (despite `set_display`
+    // and the preview-less neighbor) and give Develop a non-zero viewport.
+    let _ = draw_library_frame(&mut e);
+    assert_eq!(
+        e.core.library.as_ref().unwrap().loupe_develops(),
+        Some(ids[0])
+    );
+    assert!(
+        e.view.viewport.x > 0. && e.view.viewport.y > 0.,
+        "handoff viewport must have non-zero size: {:?}",
+        e.view.viewport
+    );
     assert!(
         !e.core.messages.line().contains("Preview unavailable"),
         "online fallback must not show a spurious preview-unavailable warning: {}",
         e.core.messages.line()
     );
+}
+
+#[test]
+fn preview_backed_loupe_fit_level_uses_full_dimensions_and_toggle_magnifier_syncs() {
+    let (_dir, mut e, ids, cache) = editor(&["a.ARW"]);
+    e.onboarding.visible = false;
+    e.core.module = crate::app::Module::Library;
+    store_kind(&e, &cache, ids[0], PreviewKind::Standard, (40, 20), 180);
+    store_kind(&e, &cache, ids[0], PreviewKind::OneToOne, (4000, 2000), 180);
+    {
+        let mut library = e.library_host().unwrap();
+        library.select(Some(ids[0]));
+        library.open_loupe();
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let _ = draw_library_frame(&mut e);
+        if e.library_host_ref()
+            .and_then(|l| l.loupe_texture_size_for_tests())
+            .is_some()
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "Standard preview never loaded");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // Fit level must reflect the 4000x2000 full photo (around 0.25-0.30 in a
+    // 1200x800 window), not the 40x20 Standard preview (~25.0).
+    let fit = e.fit_level().expect("fit_level at Fit");
+    assert!(
+        fit < 0.5,
+        "fit_level should use full 4000x2000 dimensions, not the 40x20 Standard preview: {fit}"
+    );
+    // Drop the 1:1 preview so toggling the magnifier must switch to Develop
+    // immediately inside `toggle_magnifier()`.
+    let path = e
+        .core
+        .library
+        .as_ref()
+        .unwrap()
+        .photo(ids[0])
+        .unwrap()
+        .path
+        .clone();
+    PreviewCache::open(&cache)
+        .unwrap()
+        .discard(&[path], PreviewKind::OneToOne)
+        .unwrap();
+    e.core.library.as_mut().unwrap().forget_loupe_stored();
+    e.loupe_stored_preview();
+    assert_eq!(e.core.library.as_ref().unwrap().loupe_develops(), None);
+    e.toggle_magnifier();
+    assert!(e.view.magnifier.on);
+    assert_eq!(
+        e.core.library.as_ref().unwrap().loupe_develops(),
+        Some(ids[0]),
+        "toggle_magnifier must immediately hand off to Develop when no 1:1 preview exists"
+    );
+}
+
+#[test]
+fn offline_raw_magnifier_stays_unblocked_across_frames_with_set_display() {
+    let (_dir, mut e, ids, cache) = editor(&["a.ARW"]);
+    e.onboarding.visible = false;
+    e.core.module = crate::app::Module::Library;
+    store_kind(&e, &cache, ids[0], PreviewKind::OneToOne, (300, 200), 160);
+    let path = e
+        .core
+        .library
+        .as_ref()
+        .unwrap()
+        .photo(ids[0])
+        .unwrap()
+        .path
+        .clone();
+    std::fs::remove_file(&path).unwrap();
+    {
+        let mut library = e.library_host().unwrap();
+        library.refresh().unwrap();
+        library.wait_for_availability();
+        library.select(Some(ids[0]));
+        library.open_loupe();
+    }
+    let _ = draw_library_frame(&mut e);
+    // `set_display` runs before shortcuts in `Editor::draw`; it must not clear
+    // `loupe_stored` and block `Shift+Z` on an offline RAW with a stored preview.
+    e.core.library.as_mut().unwrap().set_display(None);
+    assert_eq!(e.magnifier_blocked(), None);
+}
+
+#[test]
+fn opening_loupe_from_grid_does_not_open_develop_when_standard_preview_exists() {
+    let (_dir, mut e, ids, cache) = editor(&["a.ARW"]);
+    e.onboarding.visible = false;
+    e.core.module = crate::app::Module::Library;
+    store(&e, &cache, ids[0], 180);
+    e.library_host().unwrap().select(Some(ids[0]));
+    // Draw one Grid frame first so `loupe_stored` is None.
+    let _ = draw_library_frame(&mut e);
+    assert!(e.core.library.as_ref().unwrap().loupe_stored().is_none());
+    // Press E (or click Loupe in the toolbar): `loupe_stored_preview` resolves
+    // before `loupe_viewport` runs, so Develop never opens the RAW.
+    e.library_host().unwrap().open_loupe();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let _ = draw_library_frame(&mut e);
+        if e.library_host_ref()
+            .and_then(|l| l.loupe_texture_size_for_tests())
+            .is_some()
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Loupe never showed Standard preview"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(e.core.document.catalog_photo, None);
+    assert_eq!(e.core.library.as_ref().unwrap().loupe_develops(), None);
 }
