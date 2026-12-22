@@ -387,6 +387,7 @@ mod tests {
         wait(&READS);
         VERSION.store(1, Ordering::SeqCst);
         placing.renew(&wanted.path);
+        ANSWERS.store(0, Ordering::SeqCst);
         drop(gate);
         // Its answer comes, and is dropped; the render is wanted again.
         wait(&ANSWERS);
@@ -397,6 +398,27 @@ mod tests {
             answer(&mut placing, &wanted),
             Placed::Unplaced(UNREADABLE)
         ));
+        placing.stop();
+    }
+
+    #[test]
+    fn get_wakes_once_when_recording_a_new_want() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wake = {
+            let wakes = wakes.clone();
+            Arc::new(move || {
+                wakes.fetch_add(1, Ordering::SeqCst);
+            })
+        };
+        let mut placing = Placing::with(wake, |_| Ok(None));
+        let wanted = job(1).wanted;
+        assert!(placing.get(&wanted).is_none());
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+        // Repeated polls while already wanted must not re-wake or spin.
+        assert!(placing.get(&wanted).is_none());
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+        assert_eq!(placing.take_wants(), vec![wanted]);
         placing.stop();
     }
 
