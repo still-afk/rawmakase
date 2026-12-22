@@ -1039,6 +1039,7 @@ impl<
                 .or(one_to_one_size.filter(|_| {
                     stored.is_some()
                         && has_one_to_one
+                        && stored_preview_ready
                         && !lens_unreadable
                         && !(own_region && regions.error.is_some())
                 }))
